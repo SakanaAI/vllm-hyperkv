@@ -11,7 +11,7 @@ Track id: `async-dynamic-kv-layout-_20260626`
 
 ## Current state
 
-Implementation is complete, verified, and reviewed; commit is pending. The working tree is still uncommitted. All dirty files are pi-owned implementation/docs/test work for this track. Temporary `.pi-tmp/` smoke scripts/logs were removed.
+Implementation is complete, verified, reviewed, and locally committed. Temporary `.pi-tmp/` smoke scripts/logs were removed.
 
 Current branch:
 
@@ -22,39 +22,13 @@ Current branch:
   - `f2ca46fb3 docs(conductor): add async kv layout spec`
   - `c4df48b3f docs(conductor): approve async kv layout plan`
 
-Current dirty files expected before commit:
+Implementation commit:
 
-- Modified:
-  - `.conductor/tracks/async-dynamic-kv-layout-_20260626/plan.md`
-  - `.conductor/tracks/async-dynamic-kv-layout-_20260626/resume.md`
-  - `.conductor/tracks/async-dynamic-kv-layout-_20260626/spec.md`
-  - `docs/design/async_dynamic_kv_layout.md`
-  - `tests/v1/core/test_single_type_kv_cache_manager.py`
-  - `vllm/v1/core/kv_cache_coordinator.py`
-  - `vllm/v1/core/kv_cache_manager.py`
-  - `vllm/v1/core/sched/output.py`
-  - `vllm/v1/core/sched/scheduler.py`
-  - `vllm/v1/core/single_type_kv_cache_manager.py`
-  - `vllm/v1/request.py`
-  - `vllm/v1/worker/gpu_input_batch.py`
-  - `vllm/v1/worker/gpu_model_runner.py`
-- Untracked:
-  - `tests/v1/kv_layout/__init__.py`
-  - `tests/v1/kv_layout/test_config.py`
-  - `tests/v1/kv_layout/test_layout.py`
-  - `tests/v1/kv_layout/test_manager.py`
-  - `tests/v1/kv_layout/test_policies.py`
-  - `tests/v1/kv_layout/test_scheduler_integration.py`
-  - `tests/v1/kv_layout/test_worker_contracts.py`
-  - `vllm/v1/kv_layout/__init__.py`
-  - `vllm/v1/kv_layout/block_utils.py`
-  - `vllm/v1/kv_layout/config.py`
-  - `vllm/v1/kv_layout/interfaces.py`
-  - `vllm/v1/kv_layout/layout.py`
-  - `vllm/v1/kv_layout/manager.py`
-  - `vllm/v1/kv_layout/policies.py`
-  - `vllm/v1/kv_layout/registry.py`
-  - `vllm/v1/kv_layout/state.py`
+- `979323a6e feat(kv): add dynamic layout manager`
+
+Completion sync:
+
+- `plan.md` and this `resume.md` record final verification/review state.
 
 ## Implemented behavior
 
@@ -156,21 +130,18 @@ Known local-login caveat:
 ## Current blockers / open items
 
 - No implementation blockers remain.
-- Final items before returning to Tan:
-  1. Stage only pi-owned files and commit. Do not push.
-  2. Update this resume/plan with the implementation commit hash if committing in a separate final docs commit.
-  3. Report commit hash, verification commands, assumptions, and any remaining caveats.
+- No follow-up migration is required for existing requests because dynamic KV is opt-in through `SamplingParams.extra_args["kv_memory"]`.
+- Do not push unless Tan explicitly asks.
 
 ## Resume steps
+
+If this track is resumed later:
 
 1. Start in repo root:
    - `/home/rujikorn_sakana_ai/research/vllm-hyperkv`
 2. Check state:
    - `git status --short --branch --untracked-files=all`
-3. Commit:
-   - use explicit-path staging;
-   - exclude any temporary `.pi-tmp/` files if they reappear;
-   - commit message should be concise Conventional Commits style, likely `feat(kv): add dynamic layout manager`.
+3. Continue from commit `979323a6e` or later.
 
 ## .lat-md drift checks
 

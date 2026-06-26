@@ -1,6 +1,6 @@
 # Track Plan: Async Dynamic KV Layout and Materialization
 
-Status: implementation complete and reviewed; commit pending.
+Status: complete.
 
 Use `spec.md` as the behavior contract. This plan implements the experimental framework in small behavior slices, with raw-retention runtime integration first and async materialization as a core lifecycle/registry framework that a later out-of-tree HyperKV producer can drive.
 
@@ -60,11 +60,12 @@ Every entry maps to approved scenarios in `spec.md`.
    - Slurm/H100, 2 GPUs: `pytest tests/v1/core/test_scheduler.py -q -k "async_scheduling_pp_allows_rescheduling_with_output_placeholders"` → `1 passed, 96 deselected`.
    - Slurm/H100 public API smoke: `.pi-tmp/e2e_dynamic_kv_smoke.py` with `LLM(model="facebook/opt-125m")` and `SamplingParams.extra_args={"kv_memory": {"policy": "prompt_sliding_tail", "policy_args": {"tail_tokens": 16}}}` generated 40 tokens successfully. The temporary script/log were removed.
 
-9. Review evidence
+9. Review and commit evidence
    - `codex-review` round 1 found three actionable issues: non-dynamic async-spec visible cursor drift, unenforced `max_uncommitted_source_tokens_per_request`, and raw-retention validation occurring after physical row replacement.
    - `codex-review` round 2 found raw-retention exceptions should fail requests cleanly and the unused `WAITING_FOR_KV_MATERIALIZATION` status contradicted the implemented backpressure behavior.
    - `codex-review` round 3 found multi-active-job backpressure aggregation and stale policy-hook docs.
    - Fixes are implemented in `gpu_model_runner.py`, `manager.py`, `scheduler.py`, `request.py`, `state.py`, tests, and docs. The final quick re-review returned: `No blocking findings.`
+   - Implementation commit: `979323a6e feat(kv): add dynamic layout manager`.
 
 ## Phase 1: Configuration, registry, and contracts
 
@@ -164,8 +165,9 @@ Every entry maps to approved scenarios in `spec.md`.
 - [x] Task: Run `codex-review` on the spec, plan, resume, touched files, and Change evidence.
   - Multiple review rounds completed; final quick re-review returned no blocking findings.
 - [x] Task: Fix straightforward review findings and rerun targeted verification.
-- [ ] Task: Commit implementation in reviewable commits and report local commit hashes.
-- [ ] Task: Mark the track complete only after implementation, tests, review, and completion sync pass.
+- [x] Task: Commit implementation in reviewable commits and report local commit hashes.
+  - Commit: `979323a6e feat(kv): add dynamic layout manager`.
+- [x] Task: Mark the track complete only after implementation, tests, review, and completion sync pass.
 
 ## Notes / assumptions added during implementation planning
 

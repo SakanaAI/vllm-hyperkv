@@ -318,12 +318,17 @@ A slow overlap producer causes compression lag to exceed the configured maximum.
 - **Test risk:** dummy producers may prove lifecycle mechanics but not quality behavior of real HyperKV; the spec requires lifecycle correctness first.
 - **Maintenance risk:** supporting unsupported features through implicit compatibility branches would make the state space too large before core invariants are stable.
 
-## Open questions
+## Approved design decisions
 
-These decisions should be confirmed before implementation planning. Proposed defaults are included so approval can be explicit and quick.
+Tan approved the default decisions on 2026-06-26.
 
-1. **Request-facing configuration surface.** Proposed default: begin with an experimental typed internal config that can be carried through request metadata; avoid committing to a public API until the lifecycle is stable.
-2. **Built-in upstreamable example policy.** Proposed default: implement `prompt_sliding_tail` and `periodic_raw_truncation` in the fork; if preparing an upstream PR, lead with the smallest broadly useful policy, likely sink/window or sliding-tail.
-3. **Partial-block handling.** Proposed default: round conservatively to block boundaries and expose the rounding behavior in metrics; do not implement partial-block copying in the first implementation.
-4. **Plugin entry point group.** Proposed default: use `vllm.general_plugins` in the fork and design the registry so it can later move to `vllm.kv_memory_plugins` without changing policy/producer contracts.
-5. **Required materialization failure policy.** Proposed default: for research runs, fail fast unless policy explicitly opts into raw fallback; this prevents misleading overlap/compression metrics.
+1. **Request-facing configuration surface.** Begin with an experimental typed internal config carried through request metadata; avoid stabilizing a public API until the lifecycle is stable.
+2. **Built-in baseline policies.** Implement `prompt_sliding_tail` and `periodic_raw_truncation` in the fork. For a later upstream PR, lead with the smallest broadly useful policy.
+3. **Prompt retention.** The first sliding/truncation baselines apply to generated KV only and keep raw prompt anchor blocks. Because retention is block-granular, prompt-anchor blocks may include early generated tokens when the prompt does not end on a block boundary.
+4. **Partial-block handling.** Round conservatively to block boundaries and expose rounding behavior in metrics; do not implement partial-block copying in the first implementation.
+5. **Plugin entry point group.** Use `vllm.general_plugins` in the fork and design the registry so it can later move to `vllm.kv_memory_plugins` without changing policy/producer contracts.
+6. **Required materialization failure policy.** Fail fast unless a policy explicitly opts into raw fallback; this prevents misleading overlap/compression metrics.
+7. **Epoch compatibility.** Increment layout epochs on committed layout rewrites, not on every appended token. Async jobs should use an explicit compatibility predicate so overlap token appends do not invalidate a job when the leased source span remains unchanged.
+8. **Position semantics.** Retained raw KV keeps original logical model/RoPE positions. Physical cache slots may be compact, but model positions are not compacted in the first implementation.
+9. **Backpressure action.** Stall the affected request when overlap lag exceeds the configured limit; fail only if an explicit hard timeout/failure threshold is configured.
+10. **Observability surface.** Start with internal structured events and counters; promote stable public metrics after names and semantics settle.

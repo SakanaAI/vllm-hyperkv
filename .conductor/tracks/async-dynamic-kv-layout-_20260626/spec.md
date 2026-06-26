@@ -245,7 +245,7 @@ A policy seals source span `[2048:2560)` and requests an overlap materialization
 
 ### Scenario 6: Barrier materialization blocks only the affected request
 
-Two requests are running. One request reaches a barrier materialization boundary and becomes blocked waiting for the job. The other request remains schedulable. When the materialization job succeeds, the blocked request commits the new layout and resumes decoding.
+Two requests are running. One request reaches a barrier materialization boundary and remains in the running set but is skipped by per-request backpressure while the job is pending. The other request remains schedulable. When the materialization job succeeds, the blocked request commits the new layout and resumes decoding.
 
 ### Scenario 7: Producer failure keeps raw layout valid
 
@@ -281,7 +281,7 @@ A slow overlap producer causes compression lag to exceed the configured maximum.
   - Proof: dummy async producer test that delays completion while decode steps continue; assertions for source lease, invisible target blocks before commit, committed target blocks after success, and exact lag-token count.
 
 - Scenario 6: Barrier materialization blocks only the affected request
-  - Proof: scheduler test with two requests, asserting one enters a materialization-wait state while the other remains schedulable, then resumes after commit.
+  - Proof: scheduler test with two requests, asserting one running request is skipped by dynamic-KV backpressure while the other remains schedulable, then resumes after commit.
 
 - Scenario 7: Producer failure keeps raw layout valid
   - Proof: dummy producer failure test asserting target block release, source lease release, raw layout preservation, and error/metric emission.

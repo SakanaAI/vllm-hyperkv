@@ -403,25 +403,14 @@ class CachePolicy(Protocol):
     ) -> KVRetentionPlan | KVMaterializationIntent | None:
         ...
 
-    def on_layout_committed(
-        self,
-        state: KVPolicyState,
-        event: KVLayoutCommitted,
-    ) -> None:
-        ...
-
-    def on_materialization_failed(
-        self,
-        state: KVPolicyState,
-        event: KVMaterializationFailed,
-    ) -> None:
-        ...
 ```
 
 `add_tokens_prefill` and `add_tokens_decode` intentionally preserve the upstream
 RFC/PR hook names. Implementations can share a private helper for common logic,
 but the public policy surface should keep those names to make rebasing and
-upstream review easier.
+upstream review easier. Layout/failure observer hooks are future work; the
+current implementation records core-owned events and stats instead of calling
+policy callbacks.
 
 ## Producer interface
 
@@ -572,9 +561,11 @@ Barrier mode stalls the request at the compression boundary until the job
 commits. It provides cleaner semantics for quality comparisons but lower
 throughput.
 
-If a barrier job is pending, the scheduler puts the request in a blocked state
-such as `WAITING_FOR_KV_MATERIALIZATION` and does not schedule further decode
-work for that request until the job succeeds or fails.
+If a barrier job is pending, the scheduler leaves the request in `RUNNING` but
+returns a per-request backpressure decision that skips further decode work for
+that request until the job succeeds or fails. This avoids adding a second queue
+lifecycle for an experimental path while still making the stall explicit and
+observable.
 
 ### Failure and cancellation
 
@@ -583,7 +574,7 @@ If a materialization job fails:
 - target blocks are released;
 - source leases are released;
 - visible layout remains raw;
-- policy receives `on_materialization_failed`;
+- core records a failure event/stat for observability;
 - request either continues raw, stalls, or fails according to policy/config.
 
 If a request finishes or aborts while jobs are pending:
@@ -856,7 +847,7 @@ These restrictions can be relaxed after the core invariants are tested.
 
 - immediate retention after accepted tokens;
 - overlap-mode job pending while request continues to schedule;
-- barrier-mode request enters and leaves `WAITING_FOR_KV_MATERIALIZATION`;
+- barrier-mode request remains running but is skipped by per-request backpressure until materialization completes;
 - backpressure stalls only affected requests;
 - failed materialization leaves raw layout intact;
 - aborted request cancels pending jobs and frees blocks.

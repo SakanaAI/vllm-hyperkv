@@ -360,9 +360,23 @@ class KVCacheManager:
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
-        num_tokens_need_slot = min(
-            num_tokens_main_model + num_lookahead_tokens, self.max_model_len
-        )
+        dynamic_kv_state = getattr(request, "dynamic_kv_state", None)
+        if dynamic_kv_state is not None and dynamic_kv_state.enabled:
+            # Dynamic layout compacts physical KV rows while the request's
+            # logical transcript remains append-only. Allocation must therefore
+            # size the physical row from the visible KV length, not from the
+            # logical computed-token cursor. Otherwise a compacted request would
+            # immediately re-allocate blocks for evicted logical gaps.
+            num_tokens_need_slot = min(
+                dynamic_kv_state.visible_token_count
+                + num_new_tokens
+                + num_lookahead_tokens,
+                self.max_model_len,
+            )
+        else:
+            num_tokens_need_slot = min(
+                num_tokens_main_model + num_lookahead_tokens, self.max_model_len
+            )
 
         # Free the blocks that are skipped during the attention computation
         # (e.g., tokens outside the sliding window).
@@ -435,6 +449,46 @@ class KVCacheManager:
             request: The request to free the blocks.
         """
         self.coordinator.free(request.request_id)
+
+    def replace_dynamic_blocks(
+        self,
+        request_id: str,
+        retained_blocks: tuple[Sequence[KVCacheBlock], ...],
+    ) -> KVCacheBlocks:
+        """Replace a request's physical block rows after a layout commit.
+
+        The dynamic layout manager decides which logical blocks remain visible;
+        KVCacheManager owns the actual row mutation and freeing of removed
+        blocks. Prefix caching is intentionally unsupported for dynamic-layout
+        requests in the first implementation, so this primitive only needs to
+        preserve live request ownership and block ref counts.
+        """
+        self.coordinator.replace_blocks(request_id, retained_blocks)
+        return self.get_blocks(request_id)
+
+    def reserve_dynamic_blocks(
+        self, num_blocks_per_group: int
+    ) -> tuple[list[KVCacheBlock], ...]:
+        """Reserve invisible target blocks for dynamic KV materialization."""
+        return self.coordinator.reserve_blocks(num_blocks_per_group)
+
+    def lease_dynamic_blocks(
+        self, blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> None:
+        """Lease source blocks while a dynamic producer reads them."""
+        self.coordinator.lease_blocks(blocks)
+
+    def release_dynamic_blocks(
+        self, blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> None:
+        """Release dynamic source-block leases."""
+        self.coordinator.release_blocks(blocks)
+
+    def free_dynamic_reserved_blocks(
+        self, blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> None:
+        """Free invisible target blocks reserved for a failed/cancelled job."""
+        self.coordinator.release_blocks(blocks)
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int

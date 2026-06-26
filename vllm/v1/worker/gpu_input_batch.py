@@ -41,6 +41,8 @@ class CachedRequestState:
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     output_token_ids: list[int]
+    kv_visible_tokens: int | None = None
+    kv_layout_epoch: int = 0
 
     mrope_positions: torch.Tensor | None = None
     mrope_position_delta: int | None = None
@@ -166,6 +168,14 @@ class InputBatch:
             pin_memory=pin_memory,
         )
         self.num_computed_tokens_cpu = self.num_computed_tokens_cpu_tensor.numpy()
+        self.kv_visible_tokens_cpu_tensor = torch.zeros(
+            (max_num_reqs,),
+            device="cpu",
+            dtype=torch.int32,
+            pin_memory=pin_memory,
+        )
+        self.kv_visible_tokens_cpu = self.kv_visible_tokens_cpu_tensor.numpy()
+        self.kv_layout_epoch_cpu = np.zeros(max_num_reqs, dtype=np.int64)
 
         # Block table.
         self.block_table = MultiGroupBlockTable(
@@ -375,6 +385,12 @@ class InputBatch:
         self.num_tokens_no_spec[req_index] = request.num_tokens
 
         self.num_computed_tokens_cpu[req_index] = request.num_computed_tokens
+        self.kv_visible_tokens_cpu[req_index] = (
+            request.kv_visible_tokens
+            if request.kv_visible_tokens is not None
+            else request.num_computed_tokens
+        )
+        self.kv_layout_epoch_cpu[req_index] = request.kv_layout_epoch
         self.block_table.add_row(request.block_ids, req_index)
 
         if sampling_params := request.sampling_params:
@@ -525,6 +541,8 @@ class InputBatch:
         self._req_ids[req_index] = None
         self.req_output_token_ids[req_index] = None
         self.spec_token_ids[req_index].clear()
+        self.kv_visible_tokens_cpu[req_index] = 0
+        self.kv_layout_epoch_cpu[req_index] = 0
         self.block_table.clear_row(req_index)
 
         # LoRA
@@ -597,6 +615,14 @@ class InputBatch:
         self.num_computed_tokens_cpu[i1], self.num_computed_tokens_cpu[i2] = (
             self.num_computed_tokens_cpu[i2],
             self.num_computed_tokens_cpu[i1],
+        )
+        self.kv_visible_tokens_cpu[i1], self.kv_visible_tokens_cpu[i2] = (
+            self.kv_visible_tokens_cpu[i2],
+            self.kv_visible_tokens_cpu[i1],
+        )
+        self.kv_layout_epoch_cpu[i1], self.kv_layout_epoch_cpu[i2] = (
+            self.kv_layout_epoch_cpu[i2],
+            self.kv_layout_epoch_cpu[i1],
         )
 
         # NOTE: the following is unsafe
@@ -752,6 +778,12 @@ class InputBatch:
             ]
             self.num_prompt_tokens[empty_index] = self.num_prompt_tokens[last_req_index]
             self.num_computed_tokens_cpu[empty_index] = self.num_computed_tokens_cpu[
+                last_req_index
+            ]
+            self.kv_visible_tokens_cpu[empty_index] = self.kv_visible_tokens_cpu[
+                last_req_index
+            ]
+            self.kv_layout_epoch_cpu[empty_index] = self.kv_layout_epoch_cpu[
                 last_req_index
             ]
             self.block_table.move_row(last_req_index, empty_index)

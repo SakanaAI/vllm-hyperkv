@@ -20,6 +20,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     FinishReason,
 )
+from vllm.v1.kv_layout.config import KVMemoryConfig
 from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.utils import ConstantList
@@ -27,6 +28,7 @@ from vllm.v1.utils import ConstantList
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
     from vllm.v1.core.kv_cache_utils import BlockHash
+    from vllm.v1.kv_layout.state import DynamicKVRequestState
 
 
 @dataclass
@@ -111,12 +113,20 @@ class Request:
             if self.structured_output_request is not None:
                 self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 
+            self.kv_memory_config = KVMemoryConfig.from_extra_args(
+                sampling_params.extra_args
+            )
+            self.dynamic_kv_state: DynamicKVRequestState | None = None
             if sampling_params.extra_args is not None:
                 self.kv_transfer_params = sampling_params.extra_args.get(
                     "kv_transfer_params"
                 )
         else:
             raise ValueError("sampling_params and pooling_params can't both be unset")
+
+        if pooling_params is not None:
+            self.kv_memory_config = None
+            self.dynamic_kv_state = None
 
         self.prompt_token_ids = prompt_token_ids
         self.prompt_embeds = prompt_embeds

@@ -710,6 +710,9 @@ class GPUModelRunner(
         self.positions = torch.zeros(
             self.max_num_tokens, dtype=torch.int64, device=self.device
         )
+        self.kv_slot_positions = torch.zeros(
+            self.max_num_tokens, dtype=torch.int64, device=self.device
+        )
         self.query_start_loc = self._make_buffer(
             self.max_num_reqs + 1, dtype=torch.int32
         )
@@ -1222,6 +1225,8 @@ class GPUModelRunner(
                 block_ids=new_req_data.block_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 output_token_ids=[],
+                kv_visible_tokens=new_req_data.num_computed_tokens,
+                kv_layout_epoch=0,
                 lora_request=new_req_data.lora_request,
             )
             self.requests[req_id] = req_state
@@ -1273,8 +1278,19 @@ class GPUModelRunner(
         for i, req_id in enumerate(req_data.req_ids):
             req_state = self.requests[req_id]
             num_computed_tokens = req_data.num_computed_tokens[i]
+            kv_visible_tokens = (
+                req_data.kv_visible_tokens[i]
+                if req_data.kv_visible_tokens is not None
+                else num_computed_tokens
+            )
+            kv_layout_epoch = (
+                req_data.kv_layout_epochs[i]
+                if req_data.kv_layout_epochs is not None
+                else req_state.kv_layout_epoch
+            )
             new_block_ids = req_data.new_block_ids[i]
             resumed_from_preemption = req_id in req_data.resumed_req_ids
+            layout_replaced = req_id in req_data.layout_replaced_req_ids
             num_output_tokens = req_data.num_output_tokens[i]
             req_index = self.input_batch.req_id_to_index.get(req_id)
 
@@ -1322,6 +1338,8 @@ class GPUModelRunner(
 
             # Update the cached states.
             req_state.num_computed_tokens = num_computed_tokens
+            req_state.kv_visible_tokens = kv_visible_tokens
+            req_state.kv_layout_epoch = kv_layout_epoch
 
             if not is_last_rank:
                 if not req_data.new_token_ids:
@@ -1357,7 +1375,12 @@ class GPUModelRunner(
                     self.input_batch.num_tokens_no_spec[req_index] = end_idx
 
             # Update the block IDs.
-            if not resumed_from_preemption:
+            if layout_replaced:
+                assert new_block_ids is not None
+                # Dynamic KV commits replace the physical row while preserving
+                # the logical transcript and, often, the resident batch slot.
+                req_state.block_ids = new_block_ids
+            elif not resumed_from_preemption:
                 if new_block_ids is not None:
                     # Append the new blocks to the existing block IDs.
                     for block_ids, new_ids in zip(req_state.block_ids, new_block_ids):
@@ -1388,8 +1411,13 @@ class GPUModelRunner(
 
             # Update the persistent batch.
             self.input_batch.num_computed_tokens_cpu[req_index] = num_computed_tokens
+            self.input_batch.kv_visible_tokens_cpu[req_index] = kv_visible_tokens
+            self.input_batch.kv_layout_epoch_cpu[req_index] = kv_layout_epoch
             if new_block_ids is not None:
-                self.input_batch.block_table.append_row(new_block_ids, req_index)
+                if layout_replaced:
+                    self.input_batch.block_table.add_row(new_block_ids, req_index)
+                else:
+                    self.input_batch.block_table.append_row(new_block_ids, req_index)
 
             # For the last rank, we don't need to update the token_ids_cpu
             # because the sampled tokens are already cached.
@@ -1986,9 +2014,10 @@ class GPUModelRunner(
         # iteration accepted). Store in optimistic_seq_lens_cpu for use by
         # _build_attention_metadata (max_seq_len) and discard_request_mask.
         # seq_lens (GPU) will be computed later using the same optimistic values.
+        scheduled_tokens_cpu = torch.from_numpy(num_scheduled_tokens)
         torch.add(
-            self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
-            torch.from_numpy(num_scheduled_tokens),
+            self.input_batch.kv_visible_tokens_cpu_tensor[:num_reqs],
+            scheduled_tokens_cpu,
             out=self.optimistic_seq_lens_cpu[:num_reqs],
         )
         self.optimistic_seq_lens_cpu[num_reqs:].fill_(0)
@@ -2003,9 +2032,10 @@ class GPUModelRunner(
 
         # Record which requests should not be sampled,
         # so that we could clear the sampled tokens before returning
-        self.discard_request_mask.np[:num_reqs] = (
-            self.optimistic_seq_lens_cpu[:num_reqs].numpy() < num_tokens_np
+        logical_seq_lens_cpu = (
+            self.input_batch.num_computed_tokens_cpu[:num_reqs] + num_scheduled_tokens
         )
+        self.discard_request_mask.np[:num_reqs] = logical_seq_lens_cpu < num_tokens_np
         self.discard_request_mask.copy_to_gpu(num_reqs)
 
         # Sync num_accepted_tokens from CPU (set by
@@ -2081,19 +2111,35 @@ class GPUModelRunner(
         self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
         self.num_scheduled_tokens.copy_to_gpu(num_reqs)
         num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
-        self.positions[:total_num_scheduled_tokens] = (
-            self.num_computed_tokens[req_indices_gpu].to(torch.int64)
-            + self.query_pos.gpu[:total_num_scheduled_tokens]
+        kv_visible_tokens = self._resolve_kv_visible_tokens(
+            num_computed_tokens=self.num_computed_tokens[:num_reqs],
+            num_computed_tokens_cpu=self.input_batch.num_computed_tokens_cpu_tensor[
+                :num_reqs
+            ].to(device=self.device, non_blocking=True),
+            kv_visible_tokens_cpu=self.input_batch.kv_visible_tokens_cpu_tensor[
+                :num_reqs
+            ].to(device=self.device, non_blocking=True),
         )
-        self.seq_lens[:num_reqs] = (
-            self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
+        (
+            positions,
+            kv_slot_positions,
+            seq_lens,
+        ) = self._compute_logical_and_kv_positions(
+            num_computed_tokens=self.num_computed_tokens,
+            kv_visible_tokens=kv_visible_tokens,
+            req_indices=req_indices_gpu,
+            query_positions=self.query_pos.gpu[:total_num_scheduled_tokens],
+            num_scheduled_tokens=num_scheduled_tokens_gpu,
         )
+        self.positions[:total_num_scheduled_tokens] = positions
+        self.kv_slot_positions[:total_num_scheduled_tokens] = kv_slot_positions
+        self.seq_lens[:num_reqs] = seq_lens
         self.seq_lens[num_reqs:].fill_(0)
 
         self.input_batch.block_table.compute_slot_mapping(
             num_reqs,
             self.query_start_loc.gpu[: num_reqs + 1],
-            self.positions[:total_num_scheduled_tokens],
+            self.kv_slot_positions[:total_num_scheduled_tokens],
         )
 
         # Copy the tensors to the GPU.
@@ -3696,6 +3742,52 @@ class GPUModelRunner(
             inputs_embeds=inputs_embeds,
             **model_kwargs,
         )
+
+    @staticmethod
+    def _resolve_kv_visible_tokens(
+        *,
+        num_computed_tokens: torch.Tensor,
+        num_computed_tokens_cpu: torch.Tensor,
+        kv_visible_tokens_cpu: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return visible KV cursors after async-spec correction.
+
+        Normal requests store ``kv_visible_tokens == num_computed_tokens`` on
+        CPU. Async speculative decoding can correct ``num_computed_tokens`` on
+        GPU after rejected drafts, so those normal rows must follow the GPU
+        cursor. Dynamic rows keep a distinct compact visible cursor; dynamic KV
+        currently rejects speculative decoding before admission.
+        """
+        normal_layout_mask = kv_visible_tokens_cpu == num_computed_tokens_cpu
+        corrected_computed_tokens = num_computed_tokens.to(kv_visible_tokens_cpu.dtype)
+        return torch.where(
+            normal_layout_mask, corrected_computed_tokens, kv_visible_tokens_cpu
+        )
+
+    @staticmethod
+    def _compute_logical_and_kv_positions(
+        *,
+        num_computed_tokens: torch.Tensor,
+        kv_visible_tokens: torch.Tensor,
+        req_indices: torch.Tensor,
+        query_positions: torch.Tensor,
+        num_scheduled_tokens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return logical positions, compact KV slot positions, and seq lens.
+
+        Dynamic KV layouts can compact the physical cache row while preserving
+        append-only model positions. Attention kernels therefore receive slot
+        positions based on the committed visible KV length, but the model still
+        receives logical positions based on the full transcript cursor.
+        """
+        positions = (
+            num_computed_tokens[req_indices].to(torch.int64) + query_positions
+        )
+        kv_slot_positions = (
+            kv_visible_tokens[req_indices].to(torch.int64) + query_positions
+        )
+        seq_lens = kv_visible_tokens + num_scheduled_tokens
+        return positions, kv_slot_positions, seq_lens
 
     @staticmethod
     def _is_uniform_decode(

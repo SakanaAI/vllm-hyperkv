@@ -49,7 +49,9 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig
+from vllm.v1.kv_layout.interfaces import KVMaterializationIntent
+from vllm.v1.kv_layout.manager import DynamicKVLayoutManager
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -77,6 +79,7 @@ class Scheduler(SchedulerInterface):
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
+        self.speculative_config = vllm_config.speculative_config
         self.kv_cache_config = kv_cache_config
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
@@ -235,6 +238,7 @@ class Scheduler(SchedulerInterface):
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
         )
+        self.dynamic_kv_layout_manager = DynamicKVLayoutManager(block_size)
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:
@@ -359,12 +363,24 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
+        self._poll_dynamic_kv_materialization_results()
         self.kv_cache_manager.new_step_starts()
 
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            dynamic_kv_backpressure = (
+                self.dynamic_kv_layout_manager.backpressure_decision(request)
+            )
+            if dynamic_kv_backpressure.should_fail:
+                self.finish_requests(
+                    request.request_id, RequestStatus.FINISHED_ERROR
+                )
+                continue
+            if dynamic_kv_backpressure.should_block:
+                req_index += 1
+                continue
 
             if (
                 request.num_output_placeholders > 0
@@ -935,8 +951,10 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        self.dynamic_kv_layout_manager.cancel_request(request, self.kv_cache_manager)
         self.kv_cache_manager.free(request)
         self.encoder_cache_manager.free(request)
+        self.dynamic_kv_layout_manager.reset_request_after_preemption(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -961,7 +979,14 @@ class Scheduler(SchedulerInterface):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         for req_id, num_scheduled_token in num_scheduled_tokens.items():
             request = self.requests[req_id]
+            old_num_computed_tokens = request.num_computed_tokens
             request.num_computed_tokens += num_scheduled_token
+            self.dynamic_kv_layout_manager.on_tokens_scheduled(
+                request,
+                old_num_computed_tokens,
+                request.num_computed_tokens,
+                self.kv_cache_manager.get_blocks(req_id),
+            )
             request.is_prefill_chunk = request.num_computed_tokens < (
                 request.num_tokens + request.num_output_placeholders
             )
@@ -1047,7 +1072,10 @@ class Scheduler(SchedulerInterface):
         all_token_ids: dict[str, list[int]] = {}
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
+        kv_visible_tokens: list[int] = []
+        kv_layout_epochs: list[int] = []
         resumed_req_ids = set()
+        layout_replaced_req_ids = set()
 
         num_running_reqs = len(running_reqs)
         for idx, req in enumerate(itertools.chain(running_reqs, resumed_reqs)):
@@ -1070,27 +1098,49 @@ class Scheduler(SchedulerInterface):
                 ]
                 new_token_ids.append(token_ids)
             scheduled_in_prev_step = req_id in self.prev_step_scheduled_req_ids
+            dynamic_layout_replaced = (
+                self.dynamic_kv_layout_manager.consume_pending_worker_update(req)
+            )
             if idx >= num_running_reqs:
                 assert not scheduled_in_prev_step
                 resumed_req_ids.add(req_id)
-            if not scheduled_in_prev_step:
+            if dynamic_layout_replaced:
+                # Force the worker to replace the whole block-table row instead
+                # of appending. The request may still be resident in the worker
+                # batch, so this is distinct from preemption resume.
+                layout_replaced_req_ids.add(req_id)
+            if not scheduled_in_prev_step or dynamic_layout_replaced:
                 all_token_ids[req_id] = req.all_token_ids.copy()
-            new_block_ids.append(
-                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
-            )
+            if dynamic_layout_replaced:
+                new_block_ids.append(
+                    self.kv_cache_manager.get_blocks(req_id).get_block_ids(
+                        allow_none=True
+                    )
+                )
+            else:
+                new_block_ids.append(
+                    req_to_new_blocks[req_id].get_block_ids(allow_none=True)
+                )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(
                 req.num_output_tokens + req.num_output_placeholders
             )
+            kv_visible_tokens.append(
+                self.dynamic_kv_layout_manager.get_visible_token_count(req)
+            )
+            kv_layout_epochs.append(self.dynamic_kv_layout_manager.get_layout_epoch(req))
 
         return CachedRequestData(
             req_ids=req_ids,
             resumed_req_ids=resumed_req_ids,
+            layout_replaced_req_ids=layout_replaced_req_ids,
             new_token_ids=new_token_ids,
             all_token_ids=all_token_ids,
             new_block_ids=new_block_ids,
             num_computed_tokens=num_computed_tokens,
             num_output_tokens=num_output_tokens,
+            kv_visible_tokens=kv_visible_tokens,
+            kv_layout_epochs=kv_layout_epochs,
         )
 
     def _try_schedule_encoder_inputs(
@@ -1430,6 +1480,48 @@ class Scheduler(SchedulerInterface):
                     request.resumable = False
                     stopped = True
 
+            if new_token_ids and not stopped:
+                kv_decision = self.dynamic_kv_layout_manager.maybe_decide_after_decode(
+                    request
+                )
+                if kv_decision is not None:
+                    if isinstance(kv_decision, KVMaterializationIntent):
+                        try:
+                            self.dynamic_kv_layout_manager.start_materialization(
+                                request, kv_decision, self.kv_cache_manager
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to start dynamic KV materialization "
+                                "for request %s.",
+                                req_id,
+                            )
+                            request.status = RequestStatus.FINISHED_ERROR
+                            request.resumable = False
+                            stopped = True
+                    else:
+                        try:
+                            retained_blocks = (
+                                self.dynamic_kv_layout_manager.validate_retention_plan(
+                                    request, kv_decision
+                                )
+                            )
+                            self.kv_cache_manager.replace_dynamic_blocks(
+                                req_id, retained_blocks
+                            )
+                            self.dynamic_kv_layout_manager.commit_retention_plan(
+                                request, kv_decision
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to commit dynamic KV retention plan "
+                                "for request %s.",
+                                req_id,
+                            )
+                            request.status = RequestStatus.FINISHED_ERROR
+                            request.resumable = False
+                            stopped = True
+
             routed_experts = None
             if (
                 self.enable_return_routed_experts
@@ -1752,7 +1844,57 @@ class Scheduler(SchedulerInterface):
         """Returns (num_running_reqs, num_waiting_reqs)."""
         return len(self.running), len(self.waiting) + len(self.skipped_waiting)
 
+    def _poll_dynamic_kv_materialization_results(self) -> None:
+        failed_request_ids = (
+            self.dynamic_kv_layout_manager.poll_materialization_results(
+                self.requests, self.kv_cache_manager
+            )
+        )
+        if failed_request_ids:
+            self.finish_requests(failed_request_ids, RequestStatus.FINISHED_ERROR)
+
+    def _validate_dynamic_kv_request(self, request: Request) -> None:
+        config = request.kv_memory_config
+        if config is None or not config.enabled:
+            return
+        policy_name = config.policy
+        unsupported: list[str] = []
+        if self.cache_config.enable_prefix_caching:
+            unsupported.append("prefix caching")
+        if self.speculative_config is not None:
+            unsupported.append("speculative decoding")
+        if self.use_pp:
+            unsupported.append("pipeline parallelism")
+        if self.is_encoder_decoder:
+            unsupported.append("encoder-decoder models")
+        if request.sampling_params is None:
+            unsupported.append("pooling requests")
+        elif request.sampling_params.prompt_logprobs is not None:
+            unsupported.append("prompt logprobs")
+        if request.prompt_embeds is not None:
+            unsupported.append("prompt embeddings")
+        if request.mm_features:
+            unsupported.append("multimodal prompt features")
+        if self.use_v2_model_runner:
+            unsupported.append("V2 model runner")
+        if self.dcp_world_size != 1 or self.pcp_world_size != 1:
+            unsupported.append("context parallelism")
+        block_sizes: set[int] = set()
+        for group in self.kv_cache_config.kv_cache_groups:
+            block_sizes.add(group.kv_cache_spec.block_size)
+            if not isinstance(group.kv_cache_spec, FullAttentionSpec):
+                unsupported.append(type(group.kv_cache_spec).__name__)
+        if len(block_sizes) != 1:
+            unsupported.append("mixed KV cache block sizes")
+        if unsupported:
+            unsupported_str = ", ".join(sorted(set(unsupported)))
+            raise ValueError(
+                f"Dynamic KV policy {policy_name!r} does not support: "
+                f"{unsupported_str}"
+            )
+
     def add_request(self, request: Request) -> None:
+        self._validate_dynamic_kv_request(request)
         existing = self.requests.get(request.request_id)
         if existing is not None:
             update = StreamingUpdate.from_request(request)
@@ -1767,6 +1909,13 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if (
+                request.kv_memory_config is not None
+                and request.kv_memory_config.enabled
+            ):
+                self.dynamic_kv_layout_manager.init_request(
+                    request, request.kv_memory_config
+                )
             if request.resumable:
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)
@@ -1859,7 +2008,9 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        self.dynamic_kv_layout_manager.cancel_request(request, self.kv_cache_manager)
         self.kv_cache_manager.free(request)
+        self.dynamic_kv_layout_manager.clear_request(request)
         del self.requests[request.request_id]
 
     @property

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -124,6 +124,15 @@ class CachedRequestData:
     new_block_ids: list[tuple[list[int], ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
+    # Requests whose physical block rows were rewritten by a dynamic KV layout
+    # commit while they stayed resident in the worker batch.
+    layout_replaced_req_ids: set[str] = field(default_factory=set)
+    # Visible KV token count used by dynamic layouts. For normal requests this
+    # equals num_computed_tokens. Dynamic layouts keep logical token lookup and
+    # model positions in num_computed_tokens while attention sequence lengths
+    # and slot mappings use kv_visible_tokens.
+    kv_visible_tokens: list[int] | None = None
+    kv_layout_epochs: list[int] | None = None
 
     # Version of dataclass repr with token IDs obfuscated.
     def anon_repr(self) -> str:
@@ -135,11 +144,14 @@ class CachedRequestData:
             f"CachedRequestData("
             f"req_ids={self.req_ids},"
             f"resumed_req_ids={self.resumed_req_ids},"
+            f"layout_replaced_req_ids={self.layout_replaced_req_ids},"
             f"new_token_ids_lens={new_token_ids_lens},"
             f"all_token_ids_lens={all_token_ids_lens},"
             f"new_block_ids={self.new_block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
-            f"num_output_tokens={self.num_output_tokens}"
+            f"num_output_tokens={self.num_output_tokens},"
+            f"kv_visible_tokens={self.kv_visible_tokens},"
+            f"kv_layout_epochs={self.kv_layout_epochs}"
             f")"
         )
 
@@ -169,11 +181,14 @@ class CachedRequestData:
         return cls(
             req_ids=[],
             resumed_req_ids=set(),
+            layout_replaced_req_ids=set(),
             new_token_ids=[],
             all_token_ids={},
             new_block_ids=[],
             num_computed_tokens=[],
             num_output_tokens=[],
+            kv_visible_tokens=[],
+            kv_layout_epochs=[],
         )
 
 

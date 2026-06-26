@@ -1,0 +1,465 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""
+Lifecycle tests for the core dynamic KV layout manager.
+
+Key contracts:
+- Raw-retention commits compact physical rows transactionally.
+- Async materialization leases source blocks, keeps targets invisible until
+  success, rejects stale results, and records exact overlap lag.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+import pytest
+
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.kv_layout.config import KVMemoryConfig
+from vllm.v1.kv_layout.interfaces import (
+    KVMaterializationIntent,
+    KVMaterializationJob,
+    KVMaterializationResult,
+    KVRetentionPlan,
+    KVVisibleSegment,
+    LogicalTokenSpan,
+)
+from vllm.v1.kv_layout.manager import DynamicKVLayoutManager
+from vllm.v1.kv_layout.registry import KVLayoutRegistry
+
+
+@dataclass(slots=True)
+class FakeRequest:
+    request_id: str = "req"
+    num_prompt_tokens: int = 5
+    num_computed_tokens: int = 0
+    dynamic_kv_state: object | None = None
+    finished: bool = False
+
+    def is_finished(self) -> bool:
+        return self.finished
+
+
+@dataclass(slots=True)
+class FakeKVCacheManager:
+    rows: tuple[list[KVCacheBlock], ...]
+    next_block_id: int = 100
+    replaced_rows: list[tuple[list[KVCacheBlock], ...]] = field(default_factory=list)
+    reserved_history: list[tuple[tuple[KVCacheBlock, ...], ...]] = field(
+        default_factory=list
+    )
+
+    def replace_dynamic_blocks(
+        self, request_id: str, retained_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> KVCacheBlocks:
+        new_rows = tuple(list(group) for group in retained_blocks)
+        retained_ids = {id(block) for group in new_rows for block in group}
+        for block in [block for group in self.rows for block in group]:
+            if id(block) not in retained_ids:
+                block.ref_cnt -= 1
+        self.rows = new_rows
+        self.replaced_rows.append(new_rows)
+        return KVCacheBlocks(self.rows)
+
+    def reserve_dynamic_blocks(
+        self, num_blocks_per_group: int
+    ) -> tuple[tuple[KVCacheBlock, ...], ...]:
+        rows: list[tuple[KVCacheBlock, ...]] = []
+        for _ in self.rows:
+            blocks = []
+            for _ in range(num_blocks_per_group):
+                block = KVCacheBlock(block_id=self.next_block_id, ref_cnt=1)
+                self.next_block_id += 1
+                blocks.append(block)
+            rows.append(tuple(blocks))
+        reserved = tuple(rows)
+        self.reserved_history.append(reserved)
+        return reserved
+
+    def lease_dynamic_blocks(self, blocks: tuple[Sequence[KVCacheBlock], ...]) -> None:
+        for block in [block for group in blocks for block in group]:
+            block.ref_cnt += 1
+
+    def release_dynamic_blocks(
+        self, blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> None:
+        for block in [block for group in blocks for block in group]:
+            block.ref_cnt -= 1
+
+    def free_dynamic_reserved_blocks(
+        self, blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> None:
+        self.release_dynamic_blocks(blocks)
+
+
+class DummyProducer:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.submitted: list[KVMaterializationJob] = []
+        self.results: list[KVMaterializationResult] = []
+        self.cancelled: list[str] = []
+
+    def supports(self, job: KVMaterializationJob) -> bool:
+        return True
+
+    def submit(self, jobs: Sequence[KVMaterializationJob]) -> Sequence[str]:
+        self.submitted.extend(jobs)
+        return [job.job_id for job in jobs]
+
+    def poll(self) -> Sequence[KVMaterializationResult]:
+        results = tuple(self.results)
+        self.results.clear()
+        return results
+
+    def cancel(self, job_ids: Collection[str]) -> None:
+        self.cancelled.extend(job_ids)
+
+
+def _blocks(count: int, start_id: int = 0) -> list[KVCacheBlock]:
+    return [KVCacheBlock(block_id=start_id + i, ref_cnt=1) for i in range(count)]
+
+
+def _init_manager(
+    request: FakeRequest, config: KVMemoryConfig, block_count: int = 4
+) -> tuple[DynamicKVLayoutManager, FakeKVCacheManager]:
+    manager = DynamicKVLayoutManager(block_size=4)
+    manager.init_request(request, config)  # type: ignore[arg-type]
+    kv_manager = FakeKVCacheManager(rows=(_blocks(block_count),))
+    manager.on_tokens_scheduled(
+        request,  # type: ignore[arg-type]
+        old_computed_token_count=0,
+        new_computed_token_count=block_count * 4,
+        current_blocks=KVCacheBlocks(kv_manager.rows),
+    )
+    request.num_computed_tokens = block_count * 4
+    return manager, kv_manager
+
+
+def test_raw_retention_commit_compacts_visible_rows() -> None:
+    request = FakeRequest()
+    config = KVMemoryConfig.from_object(
+        {"policy": "prompt_sliding_tail", "policy_args": {"tail_tokens": 4}}
+    )
+    manager, kv_manager = _init_manager(request, config)
+
+    plan = manager.maybe_decide_after_decode(request)  # type: ignore[arg-type]
+    assert plan is not None
+    assert not isinstance(plan, KVMaterializationIntent)
+    retained = request.dynamic_kv_state.retained_blocks_by_group(
+        plan.retained_logical_blocks
+    )
+    kv_manager.replace_dynamic_blocks(request.request_id, retained)
+    manager.commit_retention_plan(request, plan)  # type: ignore[arg-type]
+
+    state = request.dynamic_kv_state
+    assert state.layout_epoch == 1
+    assert state.visible_token_count == 12
+    assert state.retained_logical_blocks == (0, 1, 3)
+    assert [block.block_id for block in kv_manager.rows[0]] == [0, 1, 3]
+    assert state.pending_worker_update
+    assert state.stats.evicted_tokens == 4
+
+
+def test_retention_plan_validation_runs_before_physical_row_replace() -> None:
+    request = FakeRequest()
+    config = KVMemoryConfig.from_object(
+        {"policy": "prompt_sliding_tail", "policy_args": {"tail_tokens": 4}}
+    )
+    manager, kv_manager = _init_manager(request, config)
+    bad_plan = KVRetentionPlan(
+        request_id=request.request_id,
+        base_epoch=0,
+        retained_logical_blocks=(0,),
+        visible_segments=(
+            KVVisibleSegment(
+                kind="raw",
+                logical_span=LogicalTokenSpan(0, 4),
+                physical_token_count=4,
+            ),
+        ),
+        visible_token_count=8,
+        evicted_token_count=4,
+        reason="bad-custom-policy",
+    )
+
+    with pytest.raises(ValueError, match="visible_token_count"):
+        manager.validate_retention_plan(request, bad_plan)  # type: ignore[arg-type]
+
+    state = request.dynamic_kv_state
+    assert state.layout_epoch == 0
+    assert state.visible_token_count == 16
+    assert [block.block_id for block in kv_manager.rows[0]] == [0, 1, 2, 3]
+
+
+def test_materialization_rejects_uncommitted_source_token_budget() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "overlap",
+            "max_uncommitted_source_tokens_per_request": 3,
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    intent = KVMaterializationIntent(
+        request_id=request.request_id,
+        base_epoch=0,
+        source_span=LogicalTokenSpan(4, 8),
+        target_token_count=4,
+        producer_name="not-needed",
+        commit_mode="overlap",
+        reason="unit-test",
+    )
+
+    with pytest.raises(ValueError, match="max_uncommitted_source_tokens"):
+        manager.start_materialization(
+            request, intent, kv_manager  # type: ignore[arg-type]
+        )
+
+    assert kv_manager.reserved_history == []
+    assert request.dynamic_kv_state.active_job_ids == set()
+
+
+def test_overlap_materialization_commits_target_after_success() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "overlap",
+            "max_compression_lag_tokens": 8,
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    producer_name = f"dummy_{uuid4().hex}"
+    producer = DummyProducer(producer_name)
+    KVLayoutRegistry.register_producer(producer_name, lambda: producer)
+
+    intent = KVMaterializationIntent(
+        request_id=request.request_id,
+        base_epoch=0,
+        source_span=LogicalTokenSpan(4, 8),
+        target_token_count=4,
+        producer_name=producer_name,
+        commit_mode="overlap",
+        reason="unit-test",
+    )
+    job = manager.start_materialization(
+        request, intent, kv_manager  # type: ignore[arg-type]
+    )
+
+    source_block = kv_manager.rows[0][1]
+    target_block_id = producer.submitted[0].target_spans[0].block_ids[0]
+    assert job.job_id == producer.submitted[0].job_id
+    assert source_block.ref_cnt == 2
+    assert [block.block_id for block in kv_manager.rows[0]] == [0, 1, 2, 3]
+    assert target_block_id not in [block.block_id for block in kv_manager.rows[0]]
+
+    request.num_computed_tokens = 20
+    producer.results.append(
+        KVMaterializationResult(
+            job_id=job.job_id,
+            request_id=request.request_id,
+            status="success",
+        )
+    )
+    failed = manager.poll_materialization_results(
+        {request.request_id: request}, kv_manager  # type: ignore[arg-type]
+    )
+
+    state = request.dynamic_kv_state
+    assert failed == ()
+    assert state.layout_epoch == 1
+    assert [block.block_id for block in kv_manager.rows[0]] == [0, 100, 2, 3]
+    assert source_block.ref_cnt == 0
+    assert kv_manager.rows[0][1].ref_cnt == 1
+    assert state.stats.max_compression_lag_tokens == 4
+    assert state.events[-1].commit_token_index == 20
+    assert state.events[-1].status == "success"
+    assert state.pending_worker_update
+
+
+def test_barrier_materialization_blocks_only_the_active_request() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "barrier",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    producer_name = f"dummy_{uuid4().hex}"
+    producer = DummyProducer(producer_name)
+    KVLayoutRegistry.register_producer(producer_name, lambda: producer)
+
+    intent = KVMaterializationIntent(
+        request_id=request.request_id,
+        base_epoch=0,
+        source_span=LogicalTokenSpan(4, 8),
+        target_token_count=4,
+        producer_name=producer_name,
+        commit_mode="barrier",
+        reason="unit-test",
+    )
+    manager.start_materialization(request, intent, kv_manager)  # type: ignore[arg-type]
+
+    decision = manager.backpressure_decision(request)  # type: ignore[arg-type]
+
+    assert decision.should_block
+    assert not decision.should_fail
+    assert decision.reason == "barrier materialization pending"
+
+
+def test_backpressure_uses_worst_active_materialization_job() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "overlap",
+            "max_inflight_jobs_per_request": 2,
+            "max_compression_lag_tokens": 8,
+            "backpressure_action": "fail",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    producer_name = f"dummy_{uuid4().hex}"
+    producer = DummyProducer(producer_name)
+    KVLayoutRegistry.register_producer(producer_name, lambda: producer)
+
+    first_job = manager.start_materialization(
+        request,  # type: ignore[arg-type]
+        KVMaterializationIntent(
+            request_id=request.request_id,
+            base_epoch=0,
+            source_span=LogicalTokenSpan(4, 8),
+            target_token_count=4,
+            producer_name=producer_name,
+            commit_mode="overlap",
+            reason="unit-test",
+        ),
+        kv_manager,
+    )
+    request.num_computed_tokens = 20
+    manager.start_materialization(
+        request,  # type: ignore[arg-type]
+        KVMaterializationIntent(
+            request_id=request.request_id,
+            base_epoch=0,
+            source_span=LogicalTokenSpan(8, 12),
+            target_token_count=4,
+            producer_name=producer_name,
+            commit_mode="overlap",
+            reason="unit-test",
+        ),
+        kv_manager,
+    )
+    request.num_computed_tokens = 25
+
+    decision = manager.backpressure_decision(request)  # type: ignore[arg-type]
+
+    assert decision.should_fail
+    assert not decision.should_block
+    assert decision.active_job_id == first_job.job_id
+    assert decision.compression_lag_tokens == 9
+    assert request.dynamic_kv_state.stats.current_compression_lag_tokens == 9
+
+
+def test_stale_materialization_result_releases_reserved_blocks() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "overlap",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    producer_name = f"dummy_{uuid4().hex}"
+    producer = DummyProducer(producer_name)
+    KVLayoutRegistry.register_producer(producer_name, lambda: producer)
+
+    intent = KVMaterializationIntent(
+        request_id=request.request_id,
+        base_epoch=0,
+        source_span=LogicalTokenSpan(4, 8),
+        target_token_count=4,
+        producer_name=producer_name,
+        commit_mode="overlap",
+        reason="unit-test",
+    )
+    job = manager.start_materialization(
+        request, intent, kv_manager  # type: ignore[arg-type]
+    )
+    source_block = kv_manager.rows[0][1]
+    target_block = kv_manager.reserved_history[-1][0][0]
+    request.dynamic_kv_state.layout_epoch = 1
+    producer.results.append(
+        KVMaterializationResult(
+            job_id=job.job_id,
+            request_id=request.request_id,
+            status="success",
+        )
+    )
+
+    failed = manager.poll_materialization_results(
+        {request.request_id: request}, kv_manager  # type: ignore[arg-type]
+    )
+
+    assert failed == ()
+    assert [block.block_id for block in kv_manager.rows[0]] == [0, 1, 2, 3]
+    assert source_block.ref_cnt == 1
+    assert target_block.ref_cnt == 0
+    assert request.dynamic_kv_state.events[-1].error == "stale materialization result"
+
+
+def test_failed_materialization_result_requests_failure_and_keeps_raw() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "overlap",
+            "fail_on_materialization_error": True,
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    producer_name = f"dummy_{uuid4().hex}"
+    producer = DummyProducer(producer_name)
+    KVLayoutRegistry.register_producer(producer_name, lambda: producer)
+
+    intent = KVMaterializationIntent(
+        request_id=request.request_id,
+        base_epoch=0,
+        source_span=LogicalTokenSpan(4, 8),
+        target_token_count=4,
+        producer_name=producer_name,
+        commit_mode="overlap",
+        reason="unit-test",
+    )
+    job = manager.start_materialization(
+        request, intent, kv_manager  # type: ignore[arg-type]
+    )
+    producer.results.append(
+        KVMaterializationResult(
+            job_id=job.job_id,
+            request_id=request.request_id,
+            status="failed",
+            error="boom",
+        )
+    )
+
+    failed = manager.poll_materialization_results(
+        {request.request_id: request}, kv_manager  # type: ignore[arg-type]
+    )
+
+    assert failed == (request.request_id,)
+    assert [block.block_id for block in kv_manager.rows[0]] == [0, 1, 2, 3]
+    assert request.dynamic_kv_state.stats.failed_materialization_jobs == 1
+    assert request.dynamic_kv_state.events[-1].error == "boom"

@@ -1,0 +1,754 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Core dynamic KV layout state manager.
+
+Logical positions stay append-only; workers receive committed row replacements.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+from collections.abc import Mapping
+from contextlib import suppress
+from typing import TYPE_CHECKING
+
+from vllm.utils.math_utils import cdiv
+from vllm.v1.kv_layout.block_utils import (
+    _copy_visible_blocks,
+    _logical_blocks_for_block_span,
+    _logical_blocks_for_range,
+    _physical_spans,
+    _raw_visible_token_count,
+    _replace_visible_block_rows,
+    _segments_from_state,
+)
+from vllm.v1.kv_layout.config import KVMemoryConfig
+from vllm.v1.kv_layout.interfaces import (
+    KVBackpressureDecision,
+    KVJobLifecycleState,
+    KVLayoutStats,
+    KVMaterializationEvent,
+    KVMaterializationIntent,
+    KVMaterializationJob,
+    KVMaterializationResult,
+    KVPolicyDecision,
+    KVRetentionPlan,
+    KVSegmentProducer,
+    KVVisibleSegment,
+)
+from vllm.v1.kv_layout.layout import VirtualBlockTable
+from vllm.v1.kv_layout.registry import KVLayoutRegistry
+from vllm.v1.kv_layout.state import DynamicKVRequestState, KVMaterializationJobState
+
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.request import Request
+
+
+class DynamicKVLayoutManager:
+    def __init__(self, block_size: int) -> None:
+        self.block_size = block_size
+        self._next_job_index = 0
+        self._jobs: dict[str, KVMaterializationJobState] = {}
+        self._request_to_jobs: dict[str, set[str]] = defaultdict(set)
+        self._producer_to_jobs: dict[str, set[str]] = defaultdict(set)
+        self._producers: dict[str, KVSegmentProducer] = {}
+        self._reserved_target_blocks = 0
+
+    def init_request(self, request: Request, config: KVMemoryConfig) -> None:
+        policy = KVLayoutRegistry.get_policy(config.policy, config.policy_args)
+        stats = KVLayoutStats(policy_name=config.policy)
+        request.dynamic_kv_state = DynamicKVRequestState(
+            request_id=request.request_id,
+            config=config,
+            policy=policy,
+            prompt_token_count=request.num_prompt_tokens,
+            block_size=self.block_size,
+            layout=VirtualBlockTable.empty(request.request_id),
+            stats=stats,
+        )
+
+    def reset_request_after_preemption(self, request: Request) -> None:
+        state = request.dynamic_kv_state
+        if state is None:
+            return
+        state.layout = VirtualBlockTable.empty(request.request_id)
+        state.layout_epoch = 0
+        state.visible_token_count = 0
+        state.retained_logical_blocks = ()
+        state.logical_block_to_blocks.clear()
+        state.visible_blocks_by_group = ()
+        state.materialized_segments = ()
+        state.active_job_ids.clear()
+        state.pending_worker_update = False
+        if state.stats is not None:
+            state.stats.layout_epoch = 0
+            state.stats.retained_raw_tokens = 0
+            state.stats.evicted_tokens = 0
+            state.stats.source_block_count = 0
+            state.stats.target_block_count = 0
+            state.stats.current_compression_lag_tokens = 0
+
+    def clear_request(self, request: Request) -> None:
+        request.dynamic_kv_state = None
+
+    def cancel_request(
+        self, request: Request, kv_cache_manager: KVCacheManager
+    ) -> None:
+        state = request.dynamic_kv_state
+        if state is None:
+            return
+        job_ids = tuple(state.active_job_ids)
+        jobs_by_producer: dict[str, list[str]] = defaultdict(list)
+        for job_id in job_ids:
+            job_state = self._jobs.get(job_id)
+            if job_state is not None:
+                jobs_by_producer[job_state.job.producer_name].append(job_id)
+        for producer_name, producer_job_ids in jobs_by_producer.items():
+            producer = self._producers.get(producer_name)
+            if producer is None:
+                continue
+            with suppress(Exception):
+                producer.cancel(producer_job_ids)
+        for job_id in job_ids:
+            job_state = self._jobs.get(job_id)
+            if job_state is None:
+                continue
+            self._record_materialization_event(
+                request,
+                job_state,
+                status="cancelled",
+                lifecycle_state="raw_retired",
+                commit_token_index=None,
+                completed_time_s=time.monotonic(),
+                error="request cancelled",
+            )
+            self._cleanup_job_state(
+                job_state,
+                kv_cache_manager,
+                release_source_lease=True,
+                release_target_blocks=True,
+            )
+            state.active_job_ids.discard(job_id)
+
+    def on_tokens_scheduled(
+        self,
+        request: Request,
+        old_computed_token_count: int,
+        new_computed_token_count: int,
+        current_blocks: KVCacheBlocks,
+    ) -> None:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled:
+            return
+        if new_computed_token_count < old_computed_token_count:
+            raise ValueError("dynamic KV computed-token count cannot move backward")
+
+        old_visible_token_count = state.visible_token_count
+        self._register_new_logical_blocks(
+            state=state,
+            old_computed_token_count=old_computed_token_count,
+            new_computed_token_count=new_computed_token_count,
+            current_blocks=current_blocks,
+        )
+        state.visible_token_count += new_computed_token_count - old_computed_token_count
+        state.visible_blocks_by_group = _copy_visible_blocks(
+            current_blocks.blocks, state.visible_token_count, state.block_size
+        )
+        state.retained_logical_blocks = tuple(
+            block
+            for block in state.retained_logical_blocks
+            if block in state.logical_block_to_blocks
+        )
+        for logical_block in _logical_blocks_for_range(
+            old_computed_token_count,
+            new_computed_token_count,
+            state.block_size,
+        ):
+            if logical_block not in state.retained_logical_blocks:
+                state.retained_logical_blocks += (logical_block,)
+        state.retained_logical_blocks = tuple(
+            sorted(set(state.retained_logical_blocks))
+        )
+        state.layout = self._make_layout(
+            state=state,
+            computed_token_count=new_computed_token_count,
+        )
+        if state.stats is not None:
+            state.stats.retained_raw_tokens = _raw_visible_token_count(
+                state.retained_logical_blocks,
+                new_computed_token_count,
+                state.block_size,
+            )
+            state.stats.source_block_count = len(state.retained_logical_blocks)
+        if (
+            old_visible_token_count
+            and state.visible_token_count < old_visible_token_count
+        ):
+            raise ValueError("dynamic KV visible-token count cannot shrink on append")
+
+    def maybe_decide_after_decode(self, request: Request) -> KVPolicyDecision | None:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled:
+            return None
+        if state.active_job_ids:
+            return None
+        if request.num_computed_tokens <= request.num_prompt_tokens:
+            return None
+        context = state.make_context(request.num_computed_tokens)
+        return state.policy.add_tokens_decode(context)
+
+    def validate_retention_plan(
+        self, request: Request, plan: KVRetentionPlan
+    ) -> tuple[list[KVCacheBlock], ...]:
+        _, retained_blocks = self._validate_retention_plan(request, plan)
+        return retained_blocks
+
+    def commit_retention_plan(self, request: Request, plan: KVRetentionPlan) -> None:
+        state, retained_blocks = self._validate_retention_plan(request, plan)
+        retained = plan.retained_logical_blocks
+        dropped = set(state.logical_block_to_blocks) - set(retained)
+        for logical_block in dropped:
+            del state.logical_block_to_blocks[logical_block]
+        state.retained_logical_blocks = retained
+        state.visible_token_count = plan.visible_token_count
+        state.visible_blocks_by_group = retained_blocks
+        state.materialized_segments = ()
+        state.layout_epoch += 1
+        state.pending_worker_update = True
+        state.layout = self._make_layout(
+            state=state,
+            computed_token_count=request.num_computed_tokens,
+            explicit_segments=plan.visible_segments,
+        )
+        if state.stats is not None:
+            state.stats.layout_epoch = state.layout_epoch
+            state.stats.retained_raw_tokens = state.visible_token_count
+            state.stats.evicted_tokens += plan.evicted_token_count
+            state.stats.layout_commits += 1
+            state.stats.source_block_count = len(state.retained_logical_blocks)
+            state.stats.target_block_count = 0
+
+    def start_materialization(
+        self,
+        request: Request,
+        intent: KVMaterializationIntent,
+        kv_cache_manager: KVCacheManager,
+    ) -> KVMaterializationJob:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled:
+            raise ValueError("Cannot materialize KV for a non-dynamic request")
+        if intent.request_id != request.request_id:
+            raise ValueError("Materialization intent request_id mismatch")
+        if intent.base_epoch != state.layout_epoch:
+            raise ValueError(
+                f"Stale materialization intent for request {request.request_id}: "
+                f"intent epoch {intent.base_epoch}, current epoch {state.layout_epoch}"
+            )
+        if intent.commit_mode != state.config.commit_mode:
+            raise ValueError(
+                "Materialization intent commit_mode must match kv_memory.commit_mode"
+            )
+        if len(state.active_job_ids) >= state.config.max_inflight_jobs_per_request:
+            raise ValueError("max_inflight_jobs_per_request exceeded")
+        if (
+            state.config.max_inflight_jobs_total is not None
+            and len(self._jobs) >= state.config.max_inflight_jobs_total
+        ):
+            raise ValueError("max_inflight_jobs_total exceeded")
+
+        source_logical_blocks = _logical_blocks_for_block_span(
+            intent.source_span, state.block_size
+        )
+        max_source_tokens = state.config.max_uncommitted_source_tokens_per_request
+        if max_source_tokens is not None:
+            active_source_tokens = sum(
+                self._jobs[job_id].job.source_span.length
+                for job_id in state.active_job_ids
+                if job_id in self._jobs
+            )
+            if active_source_tokens + intent.source_span.length > max_source_tokens:
+                raise ValueError("max_uncommitted_source_tokens_per_request exceeded")
+        source_blocks = state.raw_blocks_for_logical_blocks(source_logical_blocks)
+        target_block_count = cdiv(intent.target_token_count, state.block_size)
+        reserved_after = self._reserved_target_blocks + (
+            target_block_count * len(source_blocks)
+        )
+        if (
+            state.config.max_reserved_target_blocks is not None
+            and reserved_after > state.config.max_reserved_target_blocks
+        ):
+            raise ValueError("max_reserved_target_blocks exceeded")
+
+        producer = self._get_producer(intent.producer_name)
+        target_blocks = kv_cache_manager.reserve_dynamic_blocks(target_block_count)
+        self._reserved_target_blocks = reserved_after
+        source_lease_acquired = False
+        try:
+            kv_cache_manager.lease_dynamic_blocks(source_blocks)
+            source_lease_acquired = True
+            self._next_job_index += 1
+            job_id = (
+                f"{request.request_id}:kv-materialize:"
+                f"{state.layout_epoch}:{self._next_job_index}"
+            )
+            job = KVMaterializationJob(
+                job_id=job_id,
+                request_id=request.request_id,
+                base_epoch=state.layout_epoch,
+                source_span=intent.source_span,
+                source_spans=_physical_spans(source_blocks, intent.source_span.length),
+                target_spans=_physical_spans(target_blocks, intent.target_token_count),
+                target_token_count=intent.target_token_count,
+                producer_name=intent.producer_name,
+                producer_args=dict(intent.producer_args),
+                commit_mode=intent.commit_mode,
+                trigger_token_index=request.num_computed_tokens,
+            )
+            if not producer.supports(job):
+                raise ValueError(
+                    f"KV materialization producer {producer.name!r} does not "
+                    f"support job {job.job_id}"
+                )
+            submitted_job_ids = tuple(producer.submit((job,)))
+            if submitted_job_ids and job.job_id not in submitted_job_ids:
+                raise ValueError(
+                    f"KV materialization producer {producer.name!r} did not "
+                    f"acknowledge job {job.job_id}"
+                )
+        except Exception:
+            if source_lease_acquired:
+                kv_cache_manager.release_dynamic_blocks(source_blocks)
+            kv_cache_manager.free_dynamic_reserved_blocks(target_blocks)
+            self._reserved_target_blocks -= target_block_count * len(source_blocks)
+            raise
+
+        job_state = KVMaterializationJobState(
+            job=job,
+            source_logical_blocks=source_logical_blocks,
+            source_blocks_by_group=source_blocks,
+            target_blocks_by_group=target_blocks,
+        )
+        self._jobs[job.job_id] = job_state
+        self._request_to_jobs[request.request_id].add(job.job_id)
+        self._producer_to_jobs[job.producer_name].add(job.job_id)
+        state.active_job_ids.add(job.job_id)
+        if state.stats is not None:
+            state.stats.source_block_count = len(state.retained_logical_blocks)
+            state.stats.target_block_count += job_state.target_block_count
+        return job
+
+    def poll_materialization_results(
+        self,
+        requests: Mapping[str, Request],
+        kv_cache_manager: KVCacheManager,
+    ) -> tuple[str, ...]:
+        failed_request_ids: list[str] = []
+        results: list[KVMaterializationResult] = []
+        for producer_name, producer in tuple(self._producers.items()):
+            if not self._producer_to_jobs.get(producer_name):
+                continue
+            try:
+                results.extend(producer.poll())
+            except Exception as exc:
+                for job_id in tuple(self._producer_to_jobs[producer_name]):
+                    job_state = self._jobs.get(job_id)
+                    if job_state is None:
+                        continue
+                    results.append(
+                        KVMaterializationResult(
+                            job_id=job_id,
+                            request_id=job_state.job.request_id,
+                            status="failed",
+                            error=f"producer poll failed: {exc}",
+                        )
+                    )
+
+        for result in results:
+            job_state = self._jobs.get(result.job_id)
+            if job_state is None:
+                continue
+            request = requests.get(job_state.job.request_id)
+            if request is None or request.is_finished():
+                self._cleanup_job_state(
+                    job_state,
+                    kv_cache_manager,
+                    release_source_lease=True,
+                    release_target_blocks=True,
+                )
+                continue
+            if self._handle_materialization_result(
+                request, result, job_state, kv_cache_manager
+            ):
+                failed_request_ids.append(request.request_id)
+        return tuple(failed_request_ids)
+
+    def backpressure_decision(self, request: Request) -> KVBackpressureDecision:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled or not state.active_job_ids:
+            return KVBackpressureDecision.none()
+        active_jobs: list[tuple[str, KVMaterializationJobState, int]] = []
+        for job_id in state.active_job_ids:
+            job_state = self._jobs.get(job_id)
+            if job_state is None:
+                continue
+            lag_tokens = max(
+                0, request.num_computed_tokens - job_state.job.trigger_token_index
+            )
+            active_jobs.append((job_id, job_state, lag_tokens))
+        if not active_jobs:
+            return KVBackpressureDecision.none()
+
+        max_job_id, _, max_lag_tokens = max(active_jobs, key=lambda item: item[2])
+        if state.stats is not None:
+            state.stats.current_compression_lag_tokens = max_lag_tokens
+            state.stats.max_compression_lag_tokens = max(
+                state.stats.max_compression_lag_tokens, max_lag_tokens
+            )
+
+        barrier_jobs = [
+            item for item in active_jobs if item[1].job.commit_mode == "barrier"
+        ]
+        if barrier_jobs:
+            job_id, _, lag_tokens = max(barrier_jobs, key=lambda item: item[2])
+            return KVBackpressureDecision(
+                should_block=True,
+                should_fail=False,
+                reason="barrier materialization pending",
+                active_job_id=job_id,
+                compression_lag_tokens=lag_tokens,
+            )
+        max_lag = state.config.max_compression_lag_tokens
+        if max_lag is not None and max_lag_tokens > max_lag:
+            return KVBackpressureDecision(
+                should_block=state.config.backpressure_action == "stall",
+                should_fail=state.config.backpressure_action == "fail",
+                reason="max_compression_lag_tokens exceeded",
+                active_job_id=max_job_id,
+                compression_lag_tokens=max_lag_tokens,
+            )
+        return KVBackpressureDecision.none()
+
+    def get_visible_token_count(self, request: Request) -> int:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled:
+            return request.num_computed_tokens
+        return state.visible_token_count
+
+    def get_layout_epoch(self, request: Request) -> int:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled:
+            return 0
+        return state.layout_epoch
+
+    def consume_pending_worker_update(self, request: Request) -> bool:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled or not state.pending_worker_update:
+            return False
+        state.pending_worker_update = False
+        return True
+
+    def take_events(self, request: Request) -> tuple[KVMaterializationEvent, ...]:
+        if (state := request.dynamic_kv_state) is None:
+            return ()
+        events = tuple(state.events)
+        state.events.clear()
+        return events
+
+    def _validate_retention_plan(
+        self, request: Request, plan: KVRetentionPlan
+    ) -> tuple[DynamicKVRequestState, tuple[list[KVCacheBlock], ...]]:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled:
+            raise ValueError("Cannot commit dynamic KV plan for a non-dynamic request")
+        if plan.request_id != request.request_id:
+            raise ValueError("KV retention plan request_id mismatch")
+        if plan.base_epoch != state.layout_epoch:
+            raise ValueError(
+                f"Stale KV retention plan for request {request.request_id}: "
+                f"plan epoch {plan.base_epoch}, current epoch {state.layout_epoch}"
+            )
+        retained_blocks = state.retained_blocks_by_group(plan.retained_logical_blocks)
+        # Validate the candidate virtual layout before scheduler mutates physical
+        # KV rows. Bad custom policies should fail with raw KV still committed.
+        state.layout.with_segments(
+            epoch=state.layout_epoch + 1,
+            logical_token_count=request.num_computed_tokens,
+            visible_token_count=plan.visible_token_count,
+            segments=plan.visible_segments,
+        )
+        return state, retained_blocks
+
+    def _get_producer(self, producer_name: str) -> KVSegmentProducer:
+        if (producer := self._producers.get(producer_name)) is not None:
+            return producer
+        producer = KVLayoutRegistry.get_producer(producer_name)
+        self._producers[producer_name] = producer
+        return producer
+
+    def _handle_materialization_result(
+        self,
+        request: Request,
+        result: KVMaterializationResult,
+        job_state: KVMaterializationJobState,
+        kv_cache_manager: KVCacheManager,
+    ) -> bool:
+        state = request.dynamic_kv_state
+        if state is None or not state.enabled:
+            self._cleanup_job_state(
+                job_state,
+                kv_cache_manager,
+                release_source_lease=True,
+                release_target_blocks=True,
+            )
+            return False
+        stale = job_state.job.base_epoch != state.layout_epoch
+        if stale:
+            self._record_materialization_event(
+                request,
+                job_state,
+                status=result.status,
+                lifecycle_state="raw_retired",
+                commit_token_index=None,
+                completed_time_s=result.completed_time_s,
+                error="stale materialization result",
+            )
+            state.active_job_ids.discard(job_state.job.job_id)
+            if state.stats is not None:
+                state.stats.target_block_count -= job_state.target_block_count
+            self._cleanup_job_state(
+                job_state,
+                kv_cache_manager,
+                release_source_lease=True,
+                release_target_blocks=True,
+            )
+            return False
+        if result.status != "success":
+            lifecycle_state: KVJobLifecycleState = "raw_retired"
+            self._record_materialization_event(
+                request,
+                job_state,
+                status=result.status,
+                lifecycle_state=lifecycle_state,
+                commit_token_index=None,
+                completed_time_s=result.completed_time_s,
+                error=result.error,
+            )
+            state.active_job_ids.discard(job_state.job.job_id)
+            if state.stats is not None:
+                state.stats.target_block_count -= job_state.target_block_count
+            self._cleanup_job_state(
+                job_state,
+                kv_cache_manager,
+                release_source_lease=True,
+                release_target_blocks=True,
+            )
+            if state.stats is not None:
+                if result.status == "failed":
+                    state.stats.failed_materialization_jobs += 1
+                elif result.status == "cancelled":
+                    state.stats.cancelled_materialization_jobs += 1
+            return state.config.fail_on_materialization_error
+
+        job_state.lifecycle_state = "materialized_ready"
+        self._commit_materialized_job(request, result, job_state, kv_cache_manager)
+        return False
+
+    def _commit_materialized_job(
+        self,
+        request: Request,
+        result: KVMaterializationResult,
+        job_state: KVMaterializationJobState,
+        kv_cache_manager: KVCacheManager,
+    ) -> None:
+        state = request.dynamic_kv_state
+        if state is None:
+            raise ValueError("Cannot commit materialization for cleared request state")
+        new_rows = _replace_visible_block_rows(
+            state.visible_blocks_by_group,
+            job_state.source_blocks_by_group,
+            job_state.target_blocks_by_group,
+        )
+        kv_cache_manager.replace_dynamic_blocks(request.request_id, new_rows)
+        kv_cache_manager.release_dynamic_blocks(job_state.source_blocks_by_group)
+        job_state.source_lease_released = True
+        for logical_block in job_state.source_logical_blocks:
+            state.logical_block_to_blocks.pop(logical_block, None)
+        state.retained_logical_blocks = tuple(
+            block
+            for block in state.retained_logical_blocks
+            if block not in set(job_state.source_logical_blocks)
+        )
+        state.visible_blocks_by_group = tuple(list(group) for group in new_rows)
+        state.visible_token_count = (
+            state.visible_token_count
+            - job_state.job.source_span.length
+            + job_state.job.target_token_count
+        )
+        materialized_segment = KVVisibleSegment(
+            kind="materialized",
+            logical_span=job_state.job.source_span,
+            physical_token_count=job_state.job.target_token_count,
+            physical_spans=job_state.job.target_spans,
+            producer_name=job_state.job.producer_name,
+            producer_metadata=result.producer_metadata,
+        )
+        state.materialized_segments = tuple(
+            sorted(
+                (*state.materialized_segments, materialized_segment),
+                key=lambda segment: segment.logical_span.start,
+            )
+        )
+        state.layout_epoch += 1
+        state.pending_worker_update = True
+        state.layout = self._make_layout(
+            state=state,
+            computed_token_count=request.num_computed_tokens,
+        )
+        lag_tokens = max(
+            0, request.num_computed_tokens - job_state.job.trigger_token_index
+        )
+        state.active_job_ids.discard(job_state.job.job_id)
+        if state.stats is not None:
+            state.stats.layout_epoch = state.layout_epoch
+            state.stats.retained_raw_tokens = _raw_visible_token_count(
+                state.retained_logical_blocks,
+                request.num_computed_tokens,
+                state.block_size,
+            )
+            state.stats.materialized_tokens += job_state.job.target_token_count
+            state.stats.evicted_tokens += max(
+                0, job_state.job.source_span.length - job_state.job.target_token_count
+            )
+            state.stats.layout_commits += 1
+            state.stats.current_compression_lag_tokens = lag_tokens
+            state.stats.max_compression_lag_tokens = max(
+                state.stats.max_compression_lag_tokens, lag_tokens
+            )
+            state.stats.target_block_count -= job_state.target_block_count
+            state.stats.source_block_count = len(state.retained_logical_blocks)
+        self._reserved_target_blocks -= job_state.target_block_count
+        self._record_materialization_event(
+            request,
+            job_state,
+            status="success",
+            lifecycle_state="committed",
+            commit_token_index=request.num_computed_tokens,
+            completed_time_s=result.completed_time_s,
+            error=None,
+        )
+        self._cleanup_job_state(
+            job_state,
+            kv_cache_manager,
+            release_source_lease=False,
+            release_target_blocks=False,
+        )
+
+    def _cleanup_job_state(
+        self,
+        job_state: KVMaterializationJobState,
+        kv_cache_manager: KVCacheManager,
+        *,
+        release_source_lease: bool,
+        release_target_blocks: bool,
+    ) -> None:
+        job = job_state.job
+        if release_source_lease and not job_state.source_lease_released:
+            kv_cache_manager.release_dynamic_blocks(job_state.source_blocks_by_group)
+            job_state.source_lease_released = True
+        if release_target_blocks and not job_state.target_released:
+            kv_cache_manager.free_dynamic_reserved_blocks(job_state.target_blocks_by_group)
+            job_state.target_released = True
+            self._reserved_target_blocks -= job_state.target_block_count
+        self._jobs.pop(job.job_id, None)
+        self._request_to_jobs[job.request_id].discard(job.job_id)
+        self._producer_to_jobs[job.producer_name].discard(job.job_id)
+        if not self._request_to_jobs[job.request_id]:
+            self._request_to_jobs.pop(job.request_id, None)
+        if not self._producer_to_jobs[job.producer_name]:
+            self._producer_to_jobs.pop(job.producer_name, None)
+
+    def _record_materialization_event(
+        self,
+        request: Request,
+        job_state: KVMaterializationJobState,
+        *,
+        status: str,
+        lifecycle_state: KVJobLifecycleState,
+        commit_token_index: int | None,
+        completed_time_s: float,
+        error: str | None,
+    ) -> None:
+        state = request.dynamic_kv_state
+        if state is None:
+            return
+        job = job_state.job
+        latency_ms = max(0.0, (completed_time_s - job.trigger_time_s) * 1000.0)
+        state.events.append(
+            KVMaterializationEvent(
+                job_id=job.job_id,
+                request_id=job.request_id,
+                producer_name=job.producer_name,
+                source_span=job.source_span,
+                target_token_count=job.target_token_count,
+                trigger_token_index=job.trigger_token_index,
+                commit_token_index=commit_token_index,
+                latency_ms=latency_ms,
+                status=status,  # type: ignore[arg-type]
+                lifecycle_state=lifecycle_state,
+                error=error,
+            )
+        )
+
+    def _register_new_logical_blocks(
+        self,
+        *,
+        state: DynamicKVRequestState,
+        old_computed_token_count: int,
+        new_computed_token_count: int,
+        current_blocks: KVCacheBlocks,
+    ) -> None:
+        missing_blocks = [
+            block
+            for block in _logical_blocks_for_range(
+                old_computed_token_count,
+                new_computed_token_count,
+                state.block_size,
+            )
+            if block not in state.logical_block_to_blocks
+        ]
+        if not missing_blocks:
+            return
+
+        blocks_by_group = current_blocks.blocks
+        physical_start = cdiv(state.visible_token_count, state.block_size)
+        for offset, logical_block in enumerate(missing_blocks):
+            physical_index = physical_start + offset
+            try:
+                state.logical_block_to_blocks[logical_block] = tuple(
+                    group[physical_index] for group in blocks_by_group
+                )
+            except IndexError as exc:
+                raise ValueError(
+                    "KV cache block mapping drifted while registering dynamic "
+                    f"logical block {logical_block} for request {state.request_id}"
+                ) from exc
+
+    def _make_layout(
+        self,
+        *,
+        state: DynamicKVRequestState,
+        computed_token_count: int,
+        explicit_segments: tuple[KVVisibleSegment, ...] | None = None,
+    ) -> VirtualBlockTable:
+        segments = explicit_segments
+        if segments is None:
+            segments = _segments_from_state(state, computed_token_count)
+        return state.layout.with_segments(
+            epoch=state.layout_epoch,
+            logical_token_count=computed_token_count,
+            visible_token_count=state.visible_token_count,
+            segments=segments,
+        )

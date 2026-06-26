@@ -208,6 +208,48 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.cache_blocks(request, num_computed_tokens)
 
+    def replace_blocks(
+        self,
+        request_id: str,
+        retained_blocks: tuple[Sequence[KVCacheBlock], ...],
+    ) -> tuple[list[KVCacheBlock], ...]:
+        """Replace each KV-cache group row for a dynamic layout commit."""
+        self._check_group_count(retained_blocks, "retained_blocks")
+        return tuple(
+            manager.replace_blocks(request_id, retained_blocks[i])
+            for i, manager in enumerate(self.single_type_managers)
+        )
+
+    def reserve_blocks(
+        self, num_blocks_per_group: int
+    ) -> tuple[list[KVCacheBlock], ...]:
+        """Reserve invisible target blocks for dynamic KV materialization."""
+        return tuple(
+            manager.reserve_blocks(num_blocks_per_group)
+            for manager in self.single_type_managers
+        )
+
+    def lease_blocks(self, blocks: tuple[Sequence[KVCacheBlock], ...]) -> None:
+        """Lease visible source blocks while a producer reads them."""
+        self._check_group_count(blocks, "blocks")
+        for manager, group_blocks in zip(self.single_type_managers, blocks):
+            manager.lease_blocks(group_blocks)
+
+    def release_blocks(self, blocks: tuple[Sequence[KVCacheBlock], ...]) -> None:
+        """Release a source lease or unused target reservation."""
+        self._check_group_count(blocks, "blocks")
+        for manager, group_blocks in zip(self.single_type_managers, blocks):
+            manager.release_blocks(group_blocks)
+
+    def _check_group_count(
+        self, blocks: tuple[Sequence[KVCacheBlock], ...], name: str
+    ) -> None:
+        if len(blocks) != len(self.single_type_managers):
+            raise ValueError(
+                f"{name} must have one entry per KV cache group; got "
+                f"{len(blocks)} for {len(self.single_type_managers)} groups"
+            )
+
     def free(self, request_id: str) -> None:
         """
         Free the blocks for the request.

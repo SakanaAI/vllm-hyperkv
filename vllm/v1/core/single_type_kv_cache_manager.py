@@ -335,6 +335,41 @@ class SingleTypeKVCacheManager(ABC):
         """
         return None
 
+    def replace_blocks(
+        self, request_id: str, retained_blocks: Sequence[KVCacheBlock]
+    ) -> list[KVCacheBlock]:
+        """Replace a request row with a compact retained-block row.
+
+        Dynamic KV layout commits use this primitive after the core layout
+        manager validates the new visible layout. The removed blocks are freed
+        by the owning block pool; callers must not mutate ``req_to_blocks``
+        directly because doing so would bypass ref-count cleanup.
+        """
+        old_blocks = self.req_to_blocks.get(request_id, [])
+        retained_block_list = list(retained_blocks)
+        retained_identities = {id(block) for block in retained_block_list}
+        removed_blocks = [
+            block for block in old_blocks if id(block) not in retained_identities
+        ]
+        self.req_to_blocks[request_id] = retained_block_list
+        self.block_pool.free_blocks(reversed(removed_blocks))
+        self.num_cached_block.pop(request_id, None)
+        return removed_blocks
+
+    def reserve_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Reserve invisible blocks for a dynamic materialization target."""
+        if num_blocks < 0:
+            raise ValueError("num_blocks must be non-negative")
+        return self.block_pool.get_new_blocks(num_blocks)
+
+    def lease_blocks(self, blocks: Sequence[KVCacheBlock]) -> None:
+        """Hold source blocks while an async producer reads them."""
+        self.block_pool.touch(blocks)
+
+    def release_blocks(self, blocks: Sequence[KVCacheBlock]) -> None:
+        """Release a source lease or unused target reservation."""
+        self.block_pool.free_blocks(blocks)
+
     def free(self, request_id: str) -> None:
         """
         Free the blocks for the request.

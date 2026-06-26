@@ -481,3 +481,43 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
             f"but allocator pulled {len(new_blocks)}"
         )
         total_computed = num_tokens
+
+
+def test_dynamic_replace_reserve_and_lease_blocks_update_ref_counts():
+    block_size = 2
+    spec = SlidingWindowSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+        sliding_window=8,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=16, enable_caching=False, hash_block_size=block_size
+    )
+    manager = get_sliding_window_manager(spec, block_pool, enable_caching=False)
+
+    request_id = "req"
+    owned_blocks = block_pool.get_new_blocks(3)
+    manager.req_to_blocks[request_id] = owned_blocks.copy()
+    manager.num_cached_block[request_id] = 3
+
+    removed_blocks = manager.replace_blocks(
+        request_id, [owned_blocks[0], owned_blocks[2]]
+    )
+
+    assert removed_blocks == [owned_blocks[1]]
+    assert manager.req_to_blocks[request_id] == [owned_blocks[0], owned_blocks[2]]
+    assert owned_blocks[1].ref_cnt == 0
+    assert request_id not in manager.num_cached_block
+
+    manager.lease_blocks([owned_blocks[0]])
+    assert owned_blocks[0].ref_cnt == 2
+    manager.release_blocks([owned_blocks[0]])
+    assert owned_blocks[0].ref_cnt == 1
+
+    reserved = manager.reserve_blocks(1)
+    assert len(reserved) == 1
+    assert reserved[0].ref_cnt == 1
+    manager.release_blocks(reserved)
+    assert reserved[0].ref_cnt == 0

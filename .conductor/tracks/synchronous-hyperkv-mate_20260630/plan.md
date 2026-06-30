@@ -87,6 +87,19 @@ materialization_events=4, generated_token_count=192, reusable_kv_blocks_estimate
 per-row generated_text metadata: each of 2 rows has generation_backend="vllm_dynamic_kv", vllm_generated_token_count=96, vllm_hyperkv_materialization_events=2, reusable_kv_blocks_estimate=2
 ```
 
+- Codex review found four actionable safety gaps: worker setup exceptions could escape before typed rollback results; HyperKV model/checkpoint identity was not validated against the vLLM-loaded model; `commit_mode="overlap"` was still accepted by the sync plugin; and non-block-multiple `source_chunk_tokens` were silently rounded. It also noted missing CUDA free/total snapshots and requested scheduler integration verification on GPU.
+
+- vLLM `vllm/v1/worker/kv_materialization.py`, `vllm/v1/kv_layout/interfaces.py`, and `tests/v1/kv_layout/test_worker_materialization.py` — scenarios 2, 3, 7, 9, 10; setup-time writer/materializer/source-token failures now become typed failed `KVMaterializationResult` objects, CUDA memory snapshots include free/total bytes, and worker tests cover source-token and writer setup failures before target mutation. Commit: `16a2b9d4d fix(kv): return typed materialization setup failures`.
+
+- RCM `src/ctx_to_lora/vllm_plugins/hyperkv/{checkpoint,config,materializer,policy}.py` and plugin tests — scenarios 4, 5, 7, 8, 9, 10; materializers now validate the vLLM-loaded model against the checkpoint/target model before loading/writing, checkpoint target overrides must match checkpoint base identity, the sync plugin rejects `commit_mode="overlap"`, `source_chunk_tokens` must be a multiple of the vLLM block size, and materialization metrics include CUDA free/total fields. Commit: `a995d79d fix(vllm): harden hyperkv materialization validation`.
+
+```text
+Post-review Slurm/H100 eval smoke artifact: /home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-reviewfix-20260630-112752/
+materialization_events=4, generated_token_count=192, reusable_kv_blocks_estimate=4, source_token_count=128, target_token_count=4, tokens_per_second=18.7746
+per-row generated_text metadata: each of 2 rows has generation_backend="vllm_dynamic_kv", vllm_generated_token_count=96, vllm_hyperkv_materialization_events=2, reusable_kv_blocks_estimate=2
+materialization metrics memory snapshots include cuda_memory_allocated_bytes, cuda_memory_reserved_bytes, cuda_memory_free_bytes, cuda_memory_total_bytes, and device
+```
+
 ## Phase 0: Approval and baseline audit
 
 - [x] Task: Confirm the approved spec decisions are captured.
@@ -96,7 +109,7 @@ per-row generated_text metadata: each of 2 rows has generation_backend="vllm_dyn
 - [x] Task: Audit the current vLLM worker output/result path and record exact result-carrier files in Change evidence.
   - Starting files: `vllm/v1/worker/gpu_model_runner.py`, `vllm/v1/outputs.py`, `vllm/v1/core/sched/scheduler.py`, `vllm/v1/core/sched/output.py`.
   - Decision to produce: where `KVMaterializationResult` should travel from worker to scheduler without abusing token-output structures.
-- [~] Task: Audit the current RCM HyperKV checkpoint/load path and record exact callable boundaries in Change evidence.
+- [x] Task: Audit the current RCM HyperKV checkpoint/load path and record exact callable boundaries in Change evidence.
   - Starting files: `src/ctx_to_lora/eval/interleaved_hyperkv.py`, `src/ctx_to_lora/modeling/hypernet/modulator_kv.py`, `src/ctx_to_lora/modeling/hypernet/components/hyperkv.py`, model/checkpoint loading helpers under `src/ctx_to_lora/modeling/`.
   - Decision to produce: minimal modulator/context-encoder load path for a worker materializer without loading a second base model.
 
@@ -160,7 +173,7 @@ per-row generated_text metadata: each of 2 rows has generation_backend="vllm_dyn
     - no global barrier flag is introduced;
     - one worker may queue multiple request jobs without scheduler state corruption.
   - Scenarios: 6.
-- [~] Task: Add scheduler tests for command dispatch, result commit/failure/stale cleanup, and batch request behavior.
+- [x] Task: Add scheduler tests for command dispatch, result commit/failure/stale cleanup, and batch request behavior.
   - Files: `tests/v1/kv_layout/test_scheduler_integration.py`, `tests/v1/kv_layout/test_manager.py`.
   - Scenarios: 1, 2, 3, 6, 9.
 
@@ -348,19 +361,19 @@ per-row generated_text metadata: each of 2 rows has generation_backend="vllm_dyn
 
 ## Phase 8: Review, docs, and commits
 
-- [~] Task: Update `plan.md` Change evidence after each meaningful implementation slice.
-- [~] Task: Keep `resume.md` current after each work chunk and before context compaction.
-- [ ] Task: Update vLLM design docs if core API shape changes.
+- [x] Task: Update `plan.md` Change evidence after each meaningful implementation slice.
+- [x] Task: Keep `resume.md` current after each work chunk and before context compaction.
+- [x] Task: Update vLLM design docs if core API shape changes.
   - Candidate file: `docs/design/async_dynamic_kv_layout.md` or a new phase-2 design note if clearer.
 - [x] Task: Update RCM `.lat-md/` docs if new plugin/eval modules are added.
   - Follow the `lat-md` skill before editing lattice docs.
-- [ ] Task: Run `codex-review` on the final spec, plan, resume, touched files, and Change evidence.
+- [x] Task: Run `codex-review` on the final spec, plan, resume, touched files, and Change evidence.
   - Review focus: core/plugin boundary, worker lifecycle safety, batch semantics, materializer writer safety, metrics, and tests mapping to scenarios.
-- [ ] Task: Fix straightforward review findings and rerun targeted verification.
-- [ ] Task: Commit in explicit-path, intent-split commits.
+- [x] Task: Fix straightforward review findings and rerun targeted verification.
+- [x] Task: Commit in explicit-path, intent-split commits.
   - vLLM core commits separate from RCM plugin/eval commits.
   - Do not push unless Tan explicitly asks.
-- [ ] Task: Completion sync.
+- [x] Task: Completion sync.
   - Mark track complete only after implementation, verification, review, docs sync, and commits are done.
   - Update `.conductor/tracks.md`, `metadata.json`, `resume.md`, and any relevant design docs.
 

@@ -20,6 +20,16 @@ The end goal is an out-of-tree **HyperKV** plugin that can compress a sealed raw
 KV span in the background while vLLM continues decoding, then atomically commit
 compressed/generated KV memory into the request layout once the job succeeds.
 
+Implementation status in this fork as of 2026-06-30: the first materialization
+path is synchronous/barrier per affected request. vLLM core exposes generic
+worker-materialization jobs, source leases, target reservations, a constrained
+KV target writer, typed worker results, and memory/latency snapshots. HyperKV is
+implemented out of tree in RCM through the vLLM plugin registry. Worker setup
+failures, materializer failures, and unsupported cache layouts return typed
+failed materialization results so the scheduler can roll back request-local
+state instead of relying on engine-level exceptions. Same-request overlap and
+compressed live-text position semantics remain future work.
+
 The upstreamable part is not HyperKV. The upstreamable part is a generic,
 validated, low-overhead framework for:
 

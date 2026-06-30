@@ -12,21 +12,22 @@ Track id: `synchronous-hyperkv-mate_20260630`
 
 ## Current state
 
-Tan approved implementation on 2026-06-30 with the instruction to complete, test, verify, and record assumptions/findings. vLLM generic worker-materialization infrastructure is implemented, tested, and committed. RCM HyperKV plugin config/policy/checkpoint/materializer plus standalone smoke/metrics support are implemented, tested, documented in `.lat-md`, and committed. Slurm/H100 standalone smoke passes, and the vLLM runtime fixes discovered by that smoke are committed as `d89e0b9f1 fix(kv): repair dynamic kv smoke runtime`. RCM eval backend wiring for `generation_backend="vllm_dynamic_kv"` is implemented, Slurm/H100 eval smoke passes with per-row materialization metadata, and the RCM eval slice is committed as `4a065213 fix(vllm): ignore prompt reasoning markers` plus `cdb72837 feat(eval): add vllm dynamic kv backend`. RCM `TODO.md` remains dirty/user-owned and must not be staged.
+Tan approved implementation on 2026-06-30 with the instruction to complete, test, verify, and record assumptions/findings. Phase 2 is implemented, reviewed, verified, documented, and locally committed. vLLM generic worker-materialization infrastructure is committed as `0c7176d6a`, runtime smoke fixes are committed as `d89e0b9f1`, Conductor eval evidence is committed as `49641edcb`, and post-review typed-failure/memory-snapshot hardening is committed as `16a2b9d4d`. RCM HyperKV plugin, standalone smoke, eval backend, policy fixes, and post-review validation hardening are committed as `76e55dcf`, `bcb690e2`, `4a065213`, `cdb72837`, and `a995d79d`. Slurm/H100 standalone smoke, eval smoke, post-review eval smoke, and scheduler integration tests pass. RCM `TODO.md` remains dirty/user-owned and must not be staged.
 
 The feature scope is synchronous/barrier HyperKV materialization for vLLM generation/eval, not data generation. HyperKV remains out-of-tree as an RCM plugin. vLLM core owns generic worker materialization infrastructure, source leases, target reservations, worker transport, target-block writer safety, and layout commit/rollback.
 
 ## Active phase / task
 
-- Phase: Phase 8 docs/review/commits.
-- Task: commit Conductor evidence updates in the vLLM track. Optional remaining gate: run final Codex review if Tan wants the full planned review step before marking complete.
+- Phase: Complete.
+- Task: no active implementation task remains. Do not push unless Tan explicitly asks.
 
 ## Last completed step
 
-- Slurm/H100 RCM eval smoke passed through `scripts/run_eval.py generation_backend=vllm_dynamic_kv` on a tiny Countdown canonical parquet shard.
-- Output dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-20260630-105353/`.
-- Smoke summary: 2 generated rows, 192 generated tokens, 4 materialization events, reusable-KV estimate 4 blocks, 128 source tokens materialized, 4 target tokens, 18.0833 tokens/s. Each generated row has `generation_backend="vllm_dynamic_kv"`, `vllm_generated_token_count=96`, `vllm_hyperkv_materialization_events=2`, and `vllm_hyperkv_reusable_kv_blocks_estimate=2`.
-- Latest local RCM checks passed: ruff check/format, compileall, targeted pytest (`23 passed` when combined with plugin tests), and `lat-md` checks for `src` and `tests`.
+- Fixed all actionable Codex review findings and committed them in RCM (`a995d79d`) and vLLM (`16a2b9d4d`).
+- Post-review Slurm/H100 RCM eval smoke passed through `scripts/run_eval.py generation_backend=vllm_dynamic_kv` on a tiny Countdown canonical parquet shard.
+- Output dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-reviewfix-20260630-112752/`.
+- Smoke summary: 2 generated rows, 192 generated tokens, 4 materialization events, reusable-KV estimate 4 blocks, 128 source tokens materialized, 4 target tokens, 18.7746 tokens/s. Each generated row has `generation_backend="vllm_dynamic_kv"`, `vllm_generated_token_count=96`, `vllm_hyperkv_materialization_events=2`, and `vllm_hyperkv_reusable_kv_blocks_estimate=2`. Materialization metrics now include CUDA allocated/reserved/free/total memory fields.
+- Slurm/H100 scheduler integration verification passed: `tests/v1/kv_layout/test_scheduler_integration.py` — 4 passed.
 
 ## Progress log
 
@@ -83,6 +84,16 @@ The feature scope is synchronous/barrier HyperKV materialization for vLLM genera
   - Command used `scripts/run_eval.py` with `generation_backend=vllm_dynamic_kv`, local vLLM fork on `PYTHONPATH`, `VLLM_PLUGINS=rcm_hyperkv`, `VLLM_USE_V2_MODEL_RUNNER=0`, checkpoint `train_outputs/runs/20260609-135456_kGh1j8yc_10128/checkpoint-1/pytorch_model.bin`, dataset `countdown_3to4_qwen3_06b/worker_00/val-00000.parquet`, `max_val_samples_per_ds=2`, `max_new_tokens=96`, `vllm_min_tokens=64`, `vllm_ignore_eos=true`, `vllm_hyperkv_source_chunk_tokens=32`, `vllm_hyperkv_raw_tail_tokens=0`, `vllm_hyperkv_stop_after_reasoning_end=false`, `vllm_max_model_len=2048`, `vllm_enforce_eager=true`.
   - Output dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-20260630-105353/`.
   - Evidence: materialization JSONL has 4 rows; generated-text JSONL has 2 rows with 2 materialization events and reusable-KV estimate 2 per row; result JSON reports 4 events, reusable-KV estimate 4, 192 generated tokens, and 18.0833 tokens/s.
+- 2026-06-30: Ran final Codex review and fixed all actionable findings:
+  - High: worker-side materialization setup failures could escape before becoming typed scheduler-ingestible results. Fixed in `16a2b9d4d fix(kv): return typed materialization setup failures`; tests now cover source-token and writer setup failures returning failed `KVMaterializationResult` without target mutation.
+  - High: RCM HyperKV materializer ignored vLLM-loaded model identity. Fixed in `a995d79d fix(vllm): harden hyperkv materialization validation`; the materializer now validates loaded model vs checkpoint/target identity before loading/writing.
+  - Medium: sync plugin exposed `commit_mode="overlap"`. Fixed in `a995d79d`; only `barrier` is accepted.
+  - Medium: `source_chunk_tokens` was silently rounded to block size. Fixed in `a995d79d`; non-block-multiple settings fail clearly.
+  - Minor: memory snapshots lacked CUDA free/total. Fixed in both repos; vLLM result snapshots and RCM JSONL metrics now include free/total bytes.
+  - Verification gap: scheduler integration tests were rerun under Slurm/H100 and passed (`4 passed`).
+- 2026-06-30: Post-review RCM eval smoke passed:
+  - Output dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-reviewfix-20260630-112752/`.
+  - Evidence: materialization JSONL has 4 rows; generated-text JSONL has 2 rows with 2 materialization events and reusable-KV estimate 2 per row; result JSON reports 4 events, reusable-KV estimate 4, 192 generated tokens, and 18.7746 tokens/s; materialization memory snapshots include `cuda_memory_allocated_bytes`, `cuda_memory_reserved_bytes`, `cuda_memory_free_bytes`, `cuda_memory_total_bytes`, and `device`.
 
 ## Accepted behaviors currently in scope
 
@@ -111,7 +122,7 @@ Approved scenarios in `spec.md`:
 ## Deviations from approved spec/plan
 
 - The first target-block writer intentionally supports only one unquantized full-attention KV cache group. This matches the initial supported runtime target and fails cleanly for multi-group/packed/quantized layouts. Broader layout support should be a follow-up only after a concrete model needs it.
-- Scheduler-integration tests that instantiate a full CPU scheduler cannot run in the current CUDA-only build without device-detection setup; non-scheduler core/unit tests pass locally, and full runtime validation remains assigned to Slurm/H100.
+- Scheduler-integration tests still fail locally before test logic in the CUDA-only environment with `RuntimeError: Failed to infer device type`; the same test file passes under Slurm/H100 and is the canonical verification for that slice.
 
 ## Blockers / risks
 
@@ -121,26 +132,25 @@ Approved scenarios in `spec.md`:
 
 ## Latest review outcome
 
-- Status: no review run yet.
-- Findings / fixes: none.
+- Status: Codex review completed; all actionable high/medium findings were fixed and committed.
+- Fixed findings: typed setup-failure results (`16a2b9d4d`), model/checkpoint identity validation (`a995d79d`), sync-only barrier config (`a995d79d`), explicit block-multiple source chunk validation (`a995d79d`), CUDA free/total memory snapshots (`16a2b9d4d`, `a995d79d`), and Slurm/H100 scheduler integration verification (`4 passed`).
+- A second narrow Codex review rerun was attempted after the fixes but timed out without returning findings; targeted verification and post-review Slurm eval smoke passed.
 
 ## Setup / prerequisites
 
 - vLLM repo root: `/home/rujikorn_sakana_ai/research/vllm-hyperkv`.
-- vLLM branch: `hyperkv/v0.22.0`, ahead of origin by 9 commits as of latest checkpoint; worktree clean at checkpoint.
+- vLLM branch: `hyperkv/v0.22.0`, ahead of origin by 11 commits before the final completion-doc commit.
 - RCM repo root: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine`.
-- RCM status now: branch `main` ahead of origin by 30; worktree dirty only because `TODO.md` is modified/user-owned. Do not touch or stage `TODO.md` unless Tan explicitly asks.
+- RCM status now: branch `main` ahead of origin by 31; worktree dirty only because `TODO.md` is modified/user-owned. Do not touch or stage `TODO.md` unless Tan explicitly asks.
 - Use Slurm/H100 for GPU runtime tests.
 - Use `.venv/bin/python` in the vLLM fork unless the environment is deliberately changed; avoid plain `uv run` there because earlier editable vLLM setup triggered heavy CUDA compilation.
 - Use `uv run` in RCM per its `AGENTS.md`.
 
 ## Where to pick up (next steps)
 
-1. Commit Conductor evidence updates in the vLLM repo (`plan.md`, `resume.md`). Suggested commit: `docs(conductor): record vllm dynamic kv eval evidence`.
+1. No implementation work remains.
 2. Keep RCM `TODO.md` uncommitted/user-owned. Do not stage runtime artifacts under `tmp/`.
-3. Optional final gate from the original plan: run `codex-review` on the final diff/evidence before marking the track complete.
-4. If skipping review, mark the Conductor track complete only after updating `metadata.json` / any track index expected by the local Conductor workflow.
-5. Do not push unless Tan asks.
+3. Do not push unless Tan asks.
 
 ## Verification commands
 
@@ -151,7 +161,7 @@ Verification run for the vLLM generic materialization slice:
 
 Known local verification limitation:
 
-- `tests/v1/kv_layout/test_scheduler_integration.py` currently fails before test logic in this environment with `RuntimeError: Failed to infer device type`; this needs Slurm/H100 or a CPU-enabled vLLM test setup. Full runtime verification remains pending.
+- `tests/v1/kv_layout/test_scheduler_integration.py` fails before test logic on the login/CPU environment with `RuntimeError: Failed to infer device type`; it passed under Slurm/H100 and should be treated as GPU-only verification in this CUDA-only project.
 
 RCM plugin verification already run before commit `76e55dcf`:
 
@@ -169,7 +179,7 @@ RCM smoke/metrics verification before commit `bcb690e2`:
 - `PYTHONPATH=/home/rujikorn_sakana_ai/research/vllm-hyperkv:$PWD/src uv run pytest tests/test_vllm_hyperkv_plugin_config.py tests/test_vllm_hyperkv_policy.py tests/test_vllm_hyperkv_materializer.py -q` — 9 passed.
 - `lat-md` check for `scripts/` — passed.
 
-Latest vLLM verification for uncommitted runtime fixes:
+vLLM verification for committed runtime fixes (`d89e0b9f1`):
 
 - `ruff check vllm/v1/kv_layout/manager.py vllm/v1/kv_layout/state.py tests/v1/kv_layout/test_manager.py vllm/v1/worker/gpu_input_batch.py vllm/v1/worker/gpu_model_runner.py tests/v1/kv_layout/test_worker_contracts.py` — passed.
 - `ruff format --check vllm/v1/kv_layout/manager.py vllm/v1/kv_layout/state.py tests/v1/kv_layout/test_manager.py vllm/v1/worker/gpu_input_batch.py vllm/v1/worker/gpu_model_runner.py tests/v1/kv_layout/test_worker_contracts.py` — passed.
@@ -208,6 +218,20 @@ Latest RCM vLLM dynamic-KV eval slice verification:
 - `PYTHONPATH=/home/rujikorn_sakana_ai/research/vllm-hyperkv:$PWD/src uv run pytest tests/test_vllm_dynamic_kv_eval.py tests/test_generation_eval_batch_size_defaults.py tests/test_vllm_hyperkv_plugin_config.py tests/test_vllm_hyperkv_policy.py tests/test_vllm_hyperkv_materializer.py -q` — 23 passed.
 - `lat-md` checks for RCM `src` and `tests` — passed.
 - Slurm/H100 eval smoke through `scripts/run_eval.py generation_backend=vllm_dynamic_kv` passed; artifact dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-20260630-105353/`.
+
+Post-review verification:
+
+- vLLM: `ruff check vllm/v1/kv_layout vllm/v1/worker/kv_materialization.py tests/v1/kv_layout` — passed.
+- vLLM: `ruff format --check vllm/v1/worker/kv_materialization.py vllm/v1/kv_layout/interfaces.py tests/v1/kv_layout/test_worker_materialization.py` — passed.
+- vLLM: `.venv/bin/python -m compileall -q vllm/v1/kv_layout vllm/v1/worker/kv_materialization.py tests/v1/kv_layout` — passed.
+- vLLM local-safe tests: `.venv/bin/python -m pytest tests/v1/kv_layout -q --confcutdir=tests/v1/kv_layout --ignore=tests/v1/kv_layout/test_scheduler_integration.py` — 49 passed.
+- vLLM Slurm/H100 scheduler tests: `srun --partition=a3 --time=0-00:30:00 --gpus=1 --ntasks=1 --job-name=pi-kv-sched-test /usr/bin/env PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m pytest tests/v1/kv_layout/test_scheduler_integration.py -q --confcutdir=tests/v1/kv_layout` — 4 passed.
+- RCM: `uv run ruff check src/ctx_to_lora/vllm_plugins/hyperkv/config.py src/ctx_to_lora/vllm_plugins/hyperkv/policy.py src/ctx_to_lora/vllm_plugins/hyperkv/checkpoint.py src/ctx_to_lora/vllm_plugins/hyperkv/materializer.py tests/test_vllm_hyperkv_plugin_config.py tests/test_vllm_hyperkv_policy.py tests/test_vllm_hyperkv_materializer.py` — passed.
+- RCM: `uv run ruff format --check src/ctx_to_lora/vllm_plugins/hyperkv/config.py src/ctx_to_lora/vllm_plugins/hyperkv/policy.py src/ctx_to_lora/vllm_plugins/hyperkv/checkpoint.py src/ctx_to_lora/vllm_plugins/hyperkv/materializer.py tests/test_vllm_hyperkv_plugin_config.py tests/test_vllm_hyperkv_policy.py tests/test_vllm_hyperkv_materializer.py` — passed.
+- RCM: `PYTHONPATH=/home/rujikorn_sakana_ai/research/vllm-hyperkv:$PWD/src uv run python -m compileall -q src/ctx_to_lora/vllm_plugins/hyperkv/config.py src/ctx_to_lora/vllm_plugins/hyperkv/policy.py src/ctx_to_lora/vllm_plugins/hyperkv/checkpoint.py src/ctx_to_lora/vllm_plugins/hyperkv/materializer.py tests/test_vllm_hyperkv_plugin_config.py tests/test_vllm_hyperkv_policy.py tests/test_vllm_hyperkv_materializer.py` — passed.
+- RCM plugin tests: `PYTHONPATH=/home/rujikorn_sakana_ai/research/vllm-hyperkv:$PWD/src uv run pytest tests/test_vllm_hyperkv_plugin_config.py tests/test_vllm_hyperkv_policy.py tests/test_vllm_hyperkv_materializer.py -q` — 13 passed.
+- RCM eval+plugin tests: `PYTHONPATH=/home/rujikorn_sakana_ai/research/vllm-hyperkv:$PWD/src uv run pytest tests/test_vllm_dynamic_kv_eval.py tests/test_generation_eval_batch_size_defaults.py tests/test_vllm_hyperkv_plugin_config.py tests/test_vllm_hyperkv_policy.py tests/test_vllm_hyperkv_materializer.py -q` — 26 passed.
+- RCM post-review Slurm/H100 eval smoke passed; artifact dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-reviewfix-20260630-112752/`.
 
 ## .lat-md drift checks
 

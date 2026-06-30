@@ -35,5 +35,5 @@ Example (kept uppercase here so simple status parsers do not count the example a
 
 ---
 
-- [~] **Track: synchronous HyperKV materialization**
+- [x] **Track: synchronous HyperKV materialization**
   *Link: [./tracks/synchronous-hyperkv-mate_20260630/](./tracks/synchronous-hyperkv-mate_20260630/)*

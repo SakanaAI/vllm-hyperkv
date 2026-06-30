@@ -12,20 +12,21 @@ Track id: `synchronous-hyperkv-mate_20260630`
 
 ## Current state
 
-Tan approved implementation on 2026-06-30 with the instruction to complete, test, verify, and record assumptions/findings. vLLM generic worker-materialization infrastructure is implemented, tested, and committed. RCM HyperKV plugin config/policy/checkpoint/materializer plus standalone smoke/metrics support are implemented, tested, documented in `.lat-md`, and committed. Slurm/H100 standalone smoke now passes after two vLLM runtime fixes that are implemented but not yet committed: async-scheduling output-token repair for dynamic-KV requests, and safe handling of raw logical blocks that start after a non-block-aligned materialized tail.
+Tan approved implementation on 2026-06-30 with the instruction to complete, test, verify, and record assumptions/findings. vLLM generic worker-materialization infrastructure is implemented, tested, and committed. RCM HyperKV plugin config/policy/checkpoint/materializer plus standalone smoke/metrics support are implemented, tested, documented in `.lat-md`, and committed. Slurm/H100 standalone smoke passes, and the vLLM runtime fixes discovered by that smoke are committed as `d89e0b9f1 fix(kv): repair dynamic kv smoke runtime`. RCM eval backend wiring for `generation_backend="vllm_dynamic_kv"` is implemented, Slurm/H100 eval smoke passes with per-row materialization metadata, and the RCM eval slice is committed as `4a065213 fix(vllm): ignore prompt reasoning markers` plus `cdb72837 feat(eval): add vllm dynamic kv backend`. RCM `TODO.md` remains dirty/user-owned and must not be staged.
 
 The feature scope is synchronous/barrier HyperKV materialization for vLLM generation/eval, not data generation. HyperKV remains out-of-tree as an RCM plugin. vLLM core owns generic worker materialization infrastructure, source leases, target reservations, worker transport, target-block writer safety, and layout commit/rollback.
 
 ## Active phase / task
 
-- Phase: Phase 5 standalone vLLM smoke / Phase 6 eval backend.
-- Task: commit the uncommitted vLLM smoke-runtime fixes, then add the RCM eval backend and run end-to-end eval smoke/regression checks.
+- Phase: Phase 8 docs/review/commits.
+- Task: commit Conductor evidence updates in the vLLM track. Optional remaining gate: run final Codex review if Tan wants the full planned review step before marking complete.
 
 ## Last completed step
 
-- Committed RCM smoke/metrics slice: `bcb690e2 feat(vllm): add hyperkv materialization smoke`.
-- Slurm/H100 standalone vLLM HyperKV smoke passed with 4 materialization events and reusable-KV estimate of 4 blocks; artifacts under `tmp/vllm-hyperkv-smoke/qwen3-06b-source32/` in RCM.
-- In progress: uncommitted vLLM fixes from the GPU smoke: `gpu_input_batch.py`, `gpu_model_runner.py`, `kv_layout/manager.py`, `kv_layout/state.py`, and tests.
+- Slurm/H100 RCM eval smoke passed through `scripts/run_eval.py generation_backend=vllm_dynamic_kv` on a tiny Countdown canonical parquet shard.
+- Output dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-20260630-105353/`.
+- Smoke summary: 2 generated rows, 192 generated tokens, 4 materialization events, reusable-KV estimate 4 blocks, 128 source tokens materialized, 4 target tokens, 18.0833 tokens/s. Each generated row has `generation_backend="vllm_dynamic_kv"`, `vllm_generated_token_count=96`, `vllm_hyperkv_materialization_events=2`, and `vllm_hyperkv_reusable_kv_blocks_estimate=2`.
+- Latest local RCM checks passed: ruff check/format, compileall, targeted pytest (`23 passed` when combined with plugin tests), and `lat-md` checks for `src` and `tests`.
 
 ## Progress log
 
@@ -68,6 +69,20 @@ The feature scope is synchronous/barrier HyperKV materialization for vLLM genera
   - Second failed because async scheduling left generated output IDs as `-1` placeholders when the worker materialization command arrived. `InputBatch` now tracks dynamic-KV request IDs and forces output-token tracking/repair for such requests; `GPUModelRunner._process_kv_materialization_commands(...)` repairs async output IDs before slicing materializer source tokens.
   - Third failed after a 16→1 token compression because the next raw logical block began after a non-block-aligned materialized tail. `DynamicKVRequestState.make_context(...)` now exposes only source-addressable raw blocks to policies, while retained layout accounting can keep non-source-addressable raw blocks for segment correctness. `_register_new_logical_blocks(...)` deliberately does not add source mappings while the visible cursor is not block-aligned.
   - Follow-up smoke with `source_chunk_tokens=32` passed: 2 prompts, 192 generated tokens, 4 materialization events, reusable-KV estimate 4 blocks, 22.44 tokens/s. Artifacts: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-smoke/qwen3-06b-source32/`.
+  - Commit: `d89e0b9f1 fix(kv): repair dynamic kv smoke runtime`.
+- 2026-06-30: Implemented and locally verified the RCM vLLM dynamic-KV eval backend:
+  - `EvalConfig.generation_backend` now accepts `"hf"` (default) or `"vllm_dynamic_kv"`; vLLM-only fields include dtype, max model length, tensor parallel size, GPU memory utilization, min tokens, ignore EOS, max seqs/batched tokens, HyperKV source chunk size, raw tail, cache logical size, incremental mode, stop-after-reasoning-end, target token count, and require-materialization flag.
+  - `src/ctx_to_lora/eval/runner.py` dispatches `generation_backend="vllm_dynamic_kv"` to the new backend before loading the HF/packed model path.
+  - `src/ctx_to_lora/eval/vllm_dynamic_kv_eval.py` tokenizes eval datasets with the same RCM data contracts, calls `vllm.LLM.generate()` with exact `prompt_token_ids` and `SamplingParams.extra_args["kv_memory"]`, reads plugin materialization JSONL, groups worker-internal materializer request ids back to public vLLM request ids, and writes standard generated-text JSONL rows plus top-level `vllm_*` / `vllm_hyperkv_*` metadata so existing Countdown/LinSys/AIME metrics still run through `generation_eval.py`.
+  - Eval backend sets `VLLM_WORKER_MULTIPROC_METHOD=spawn` before importing vLLM because `run_eval` touches CUDA backend state before backend dispatch and vLLM's default forked engine cannot safely inherit that state.
+  - `tests/test_vllm_dynamic_kv_eval.py` covers artifact decoding, worker-internal request id grouping, empty checkpoint dataset validation, and policy payload construction with fakes; `tests/test_generation_eval_batch_size_defaults.py` covers EvalConfig validation for the new backend.
+- 2026-06-30: Fixed an RCM HyperKV policy issue found by eval smoke:
+  - Countdown-style eval prompts can contain legacy/teacher reasoning in context, including Qwen reasoning-end markers. `HyperKVReasoningPolicy` now only lets markers generated by the current request stop generated-reasoning compression; prompt/context markers no longer disable materialization for the whole request.
+  - Added `tests/test_vllm_hyperkv_policy.py::test_policy_ignores_reasoning_marker_inside_prompt`.
+- 2026-06-30: Slurm/H100 RCM eval smoke passed:
+  - Command used `scripts/run_eval.py` with `generation_backend=vllm_dynamic_kv`, local vLLM fork on `PYTHONPATH`, `VLLM_PLUGINS=rcm_hyperkv`, `VLLM_USE_V2_MODEL_RUNNER=0`, checkpoint `train_outputs/runs/20260609-135456_kGh1j8yc_10128/checkpoint-1/pytorch_model.bin`, dataset `countdown_3to4_qwen3_06b/worker_00/val-00000.parquet`, `max_val_samples_per_ds=2`, `max_new_tokens=96`, `vllm_min_tokens=64`, `vllm_ignore_eos=true`, `vllm_hyperkv_source_chunk_tokens=32`, `vllm_hyperkv_raw_tail_tokens=0`, `vllm_hyperkv_stop_after_reasoning_end=false`, `vllm_max_model_len=2048`, `vllm_enforce_eager=true`.
+  - Output dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-20260630-105353/`.
+  - Evidence: materialization JSONL has 4 rows; generated-text JSONL has 2 rows with 2 materialization events and reusable-KV estimate 2 per row; result JSON reports 4 events, reusable-KV estimate 4, 192 generated tokens, and 18.0833 tokens/s.
 
 ## Accepted behaviors currently in scope
 
@@ -100,9 +115,9 @@ Approved scenarios in `spec.md`:
 
 ## Blockers / risks
 
-- Worker-local background materialization must avoid pretending to support batch progress if PyTorch/CUDA execution forces worker-global stalls. If implementation evidence shows unavoidable global stalls, stop for design review.
-- Real HyperKV checkpoint compatibility may require auditing whether modulator/context-encoder loading can avoid a second full generation base model copy. Current audit suggests modulator-only load plus context-encoder initialization is feasible.
-- KV target writer should initially reject unsupported packed/diff/quantized cache layouts with a clean error rather than writing incorrectly.
+- No active implementation blocker remains for phase 2.
+- Worker-local HyperKV materialization is synchronous/barrier for the affected request and materially increases per-request latency during materialization. This is expected for phase 2; overlap/concurrency optimization is a future track.
+- KV target writer still intentionally rejects unsupported packed/diff/quantized/multi-group cache layouts with a clean error rather than writing incorrectly.
 
 ## Latest review outcome
 
@@ -112,23 +127,20 @@ Approved scenarios in `spec.md`:
 ## Setup / prerequisites
 
 - vLLM repo root: `/home/rujikorn_sakana_ai/research/vllm-hyperkv`.
-- vLLM branch: `hyperkv/v0.22.0`, ahead of origin by 8 commits as of latest checkpoint.
+- vLLM branch: `hyperkv/v0.22.0`, ahead of origin by 9 commits as of latest checkpoint; worktree clean at checkpoint.
 - RCM repo root: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine`.
-- RCM status at checkpoint: `TODO.md` dirty and user-owned; do not touch it unless Tan explicitly asks.
+- RCM status now: branch `main` ahead of origin by 30; worktree dirty only because `TODO.md` is modified/user-owned. Do not touch or stage `TODO.md` unless Tan explicitly asks.
 - Use Slurm/H100 for GPU runtime tests.
 - Use `.venv/bin/python` in the vLLM fork unless the environment is deliberately changed; avoid plain `uv run` there because earlier editable vLLM setup triggered heavy CUDA compilation.
 - Use `uv run` in RCM per its `AGENTS.md`.
 
 ## Where to pick up (next steps)
 
-1. In vLLM, finish verification and commit the uncommitted runtime fixes:
-   - Dirty pi-owned files: `.conductor/tracks/synchronous-hyperkv-mate_20260630/resume.md`, `tests/v1/kv_layout/test_manager.py`, `tests/v1/kv_layout/test_worker_contracts.py`, `vllm/v1/kv_layout/manager.py`, `vllm/v1/kv_layout/state.py`, `vllm/v1/worker/gpu_input_batch.py`, `vllm/v1/worker/gpu_model_runner.py`.
-   - Re-run path-scoped `ruff check`, `ruff format --check`, `compileall`, targeted pytest, `git diff --check`, and `git diff --cached --check`.
-   - Commit likely `fix(kv): repair dynamic kv smoke runtime` or split docs vs code if preferred. Do not push.
-2. In RCM, keep `TODO.md` uncommitted/user-owned. Smoke/metrics code is already committed as `bcb690e2`.
-3. Add the RCM eval backend/wiring for Countdown/LinSys/AIME-style generation artifacts with vLLM dynamic-KV metadata.
-4. Run end-to-end eval smoke/regression checks and update plan/resume evidence.
-5. Keep committing after meaningful slices; do not push unless Tan asks.
+1. Commit Conductor evidence updates in the vLLM repo (`plan.md`, `resume.md`). Suggested commit: `docs(conductor): record vllm dynamic kv eval evidence`.
+2. Keep RCM `TODO.md` uncommitted/user-owned. Do not stage runtime artifacts under `tmp/`.
+3. Optional final gate from the original plan: run `codex-review` on the final diff/evidence before marking the track complete.
+4. If skipping review, mark the Conductor track complete only after updating `metadata.json` / any track index expected by the local Conductor workflow.
+5. Do not push unless Tan asks.
 
 ## Verification commands
 
@@ -188,7 +200,16 @@ srun --partition=a3 --time=0-00:45:00 --gpus=1 --ntasks=1 --job-name=pi-hyperkv-
 
 Result summary: `materialization_event_count=4`, `generated_token_count=192`, `materialization_reusable_kv_blocks_estimate=4`, `tokens_per_second=22.4367`. Artifacts under `tmp/vllm-hyperkv-smoke/qwen3-06b-source32/`.
 
+Latest RCM vLLM dynamic-KV eval slice verification:
+
+- `uv run ruff check src/ctx_to_lora/eval/vllm_dynamic_kv_eval.py src/ctx_to_lora/eval/runner.py src/ctx_to_lora/configs/hydra.py src/ctx_to_lora/vllm_plugins/hyperkv/policy.py tests/test_vllm_dynamic_kv_eval.py tests/test_generation_eval_batch_size_defaults.py tests/test_vllm_hyperkv_policy.py` — passed.
+- `uv run ruff format --check src/ctx_to_lora/eval/vllm_dynamic_kv_eval.py src/ctx_to_lora/eval/runner.py src/ctx_to_lora/configs/hydra.py src/ctx_to_lora/vllm_plugins/hyperkv/policy.py tests/test_vllm_dynamic_kv_eval.py tests/test_generation_eval_batch_size_defaults.py tests/test_vllm_hyperkv_policy.py` — passed.
+- `PYTHONPATH=/home/rujikorn_sakana_ai/research/vllm-hyperkv:$PWD/src uv run python -m compileall -q src/ctx_to_lora/eval/vllm_dynamic_kv_eval.py src/ctx_to_lora/eval/runner.py src/ctx_to_lora/configs/hydra.py src/ctx_to_lora/vllm_plugins/hyperkv/policy.py tests/test_vllm_dynamic_kv_eval.py tests/test_generation_eval_batch_size_defaults.py tests/test_vllm_hyperkv_policy.py` — passed.
+- `PYTHONPATH=/home/rujikorn_sakana_ai/research/vllm-hyperkv:$PWD/src uv run pytest tests/test_vllm_dynamic_kv_eval.py tests/test_generation_eval_batch_size_defaults.py tests/test_vllm_hyperkv_plugin_config.py tests/test_vllm_hyperkv_policy.py tests/test_vllm_hyperkv_materializer.py -q` — 23 passed.
+- `lat-md` checks for RCM `src` and `tests` — passed.
+- Slurm/H100 eval smoke through `scripts/run_eval.py generation_backend=vllm_dynamic_kv` passed; artifact dir: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-eval-smoke/qwen3-06b-countdown-20260630-105353/`.
+
 ## .lat-md drift checks
 
-- Last run: not applicable for docs-only plan/spec update.
-- Future RCM plugin/eval implementation should update `.lat-md/` docs if new modules or eval entrypoints are added.
+- Last run: `lat-md` checks for RCM `src` and `tests` after adding the eval backend docs passed.
+- Future changes should update `.lat-md/` docs if the eval backend entrypoint, artifact schema, or config selector changes.

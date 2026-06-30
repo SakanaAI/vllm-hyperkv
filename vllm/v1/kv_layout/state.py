@@ -82,7 +82,11 @@ class DynamicKVRequestState:
             computed_token_count=computed_token_count,
             block_size=self.block_size,
             layout_epoch=self.layout_epoch,
-            retained_logical_blocks=self.retained_logical_blocks,
+            retained_logical_blocks=tuple(
+                block
+                for block in self.retained_logical_blocks
+                if block in self.logical_block_to_blocks
+            ),
             visible_token_count=self.visible_token_count,
             token_ids=token_ids,
         )

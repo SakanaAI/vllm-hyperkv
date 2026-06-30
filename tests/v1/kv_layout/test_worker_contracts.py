@@ -22,7 +22,8 @@ import torch
 import vllm.v1.worker.gpu_model_runner as gpu_model_runner_module
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
+from vllm.v1.kv_layout.config import KV_MEMORY_EXTRA_ARG_KEY
+from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 
@@ -175,6 +176,44 @@ def test_dynamic_kv_positions_keep_logical_and_physical_cursors_separate() -> No
     assert positions.tolist() == [17, 18, 32]
     assert kv_slot_positions.tolist() == [13, 14, 28]
     assert seq_lens.tolist() == [15, 29]
+
+
+def test_dynamic_kv_requests_force_async_output_token_tracking() -> None:
+    input_batch = InputBatch(
+        max_num_reqs=2,
+        max_model_len=16,
+        max_num_batched_tokens=16,
+        device=torch.device("cpu"),
+        pin_memory=False,
+        vocab_size=1024,
+        block_sizes=[16],
+        kernel_block_sizes=[16],
+    )
+    request = CachedRequestState(
+        req_id="req",
+        prompt_token_ids=[1, 2],
+        mm_features=[],
+        sampling_params=SamplingParams(
+            extra_args={KV_MEMORY_EXTRA_ARG_KEY: {"policy": "test_dynamic_kv"}}
+        ),
+        generator=None,
+        block_ids=([1],),
+        num_computed_tokens=2,
+        output_token_ids=[-1],
+    )
+
+    input_batch.add_request(request)
+    input_batch.refresh_metadata()
+
+    assert input_batch.dynamic_kv_req_ids == {"req"}
+    assert input_batch.sampling_metadata.output_token_ids == [request.output_token_ids]
+
+    input_batch.remove_request("req")
+    input_batch.condense()
+    input_batch.refresh_metadata()
+
+    assert not input_batch.dynamic_kv_req_ids
+    assert input_batch.sampling_metadata.output_token_ids == []
 
 
 def test_non_dynamic_visible_cursor_follows_async_spec_correction() -> None:

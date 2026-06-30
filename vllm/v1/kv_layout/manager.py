@@ -703,7 +703,9 @@ class DynamicKVLayoutManager:
             kv_cache_manager.release_dynamic_blocks(job_state.source_blocks_by_group)
             job_state.source_lease_released = True
         if release_target_blocks and not job_state.target_released:
-            kv_cache_manager.free_dynamic_reserved_blocks(job_state.target_blocks_by_group)
+            kv_cache_manager.free_dynamic_reserved_blocks(
+                job_state.target_blocks_by_group
+            )
             job_state.target_released = True
             self._reserved_target_blocks -= job_state.target_block_count
         self._jobs.pop(job.job_id, None)
@@ -767,6 +769,13 @@ class DynamicKVLayoutManager:
             return
 
         blocks_by_group = current_blocks.blocks
+        if state.visible_token_count % state.block_size != 0:
+            # A compressed materialized segment can leave the next raw logical
+            # block starting in the middle of a physical KV row. The first
+            # implementation only leases/replaces whole source blocks, so keep
+            # such raw blocks out of the retained-source map instead of
+            # registering a row that would also contain materialized tokens.
+            return
         physical_start = cdiv(state.visible_token_count, state.block_size)
         for offset, logical_block in enumerate(missing_blocks):
             physical_index = physical_start + offset

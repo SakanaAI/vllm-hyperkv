@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Datastructures defining a GPU input batch
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import cast
 
@@ -15,6 +16,7 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.collection_utils import swap_dict_values
+from vllm.v1.kv_layout.config import KV_MEMORY_EXTRA_ARG_KEY
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 from vllm.v1.sample.logits_processor import (
@@ -28,6 +30,23 @@ from vllm.v1.sample.thinking_budget_state import (
 )
 from vllm.v1.utils import copy_slice
 from vllm.v1.worker.block_table import MultiGroupBlockTable
+
+
+def _sampling_params_need_dynamic_kv_token_ids(
+    sampling_params: SamplingParams,
+) -> bool:
+    """Dynamic KV materializers need generated token IDs on the worker.
+
+    Async scheduling normally defers CPU-side output-token repair unless logits
+    processors need those IDs. Worker-side KV materialization also needs them;
+    otherwise source spans may contain `-1` placeholders when a command arrives.
+    """
+
+    extra_args = sampling_params.extra_args or {}
+    raw_config = extra_args.get(KV_MEMORY_EXTRA_ARG_KEY)
+    if not isinstance(raw_config, Mapping):
+        return False
+    return raw_config.get("policy", "none") != "none"
 
 
 @dataclass
@@ -285,6 +304,7 @@ class InputBatch:
         self.logits_processing_needs_token_ids = np.zeros(max_num_reqs, dtype=bool)
 
         self.req_output_token_ids: list[list[int] | None] = []
+        self.dynamic_kv_req_ids: set[str] = set()
 
         # Store provided logitsprocs. If none are provided, initialize empty
         # data structure
@@ -394,6 +414,11 @@ class InputBatch:
         self.block_table.add_row(request.block_ids, req_index)
 
         if sampling_params := request.sampling_params:
+            if _sampling_params_need_dynamic_kv_token_ids(sampling_params):
+                self.dynamic_kv_req_ids.add(req_id)
+            else:
+                self.dynamic_kv_req_ids.discard(req_id)
+
             if sampling_params.sampling_type == SamplingType.GREEDY:
                 # Should avoid division by zero later when apply_temperature.
                 self.temperature_cpu[req_index] = 0.0
@@ -579,6 +604,7 @@ class InputBatch:
             self.allowed_token_ids_mask_cpu_tensor[req_index].fill_(False)
         self.bad_words_token_ids.pop(req_index, None)
         self.thinking_token_budget_reqs.discard(req_id)
+        self.dynamic_kv_req_ids.discard(req_id)
         return req_index
 
     def swap_states(self, i1: int, i2: int) -> None:
@@ -727,6 +753,7 @@ class InputBatch:
             self._req_ids.clear()
             self.req_output_token_ids.clear()
             self.spec_token_ids.clear()
+            self.dynamic_kv_req_ids.clear()
             return
 
         # NOTE(woosuk): This function assumes that the empty_req_indices
@@ -917,6 +944,7 @@ class InputBatch:
             or bool(self.bad_words_token_ids)
             or self.logitsprocs_need_output_token_ids
             or thinking_budget_tracks_reqs
+            or bool(self.dynamic_kv_req_ids)
         )
         output_token_ids = (
             cast(list[list[int]], self.req_output_token_ids)

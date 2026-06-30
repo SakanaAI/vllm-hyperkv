@@ -62,6 +62,19 @@ ModelRunnerOutput.kv_materialization_results
 # 31 passed
 ```
 
+- `vllm/v1/worker/gpu_input_batch.py`, `vllm/v1/worker/gpu_model_runner.py`, `tests/v1/kv_layout/test_worker_contracts.py` — scenarios 1, 2, 4, 10; fixed async-scheduling source-token repair for dynamic-KV requests so worker materializers see generated token IDs instead of `-1` placeholders.
+
+- `vllm/v1/kv_layout/manager.py`, `vllm/v1/kv_layout/state.py`, `tests/v1/kv_layout/test_manager.py` — scenarios 1, 2, 4, 9; after non-block-aligned materialized tails, raw logical blocks remain visible for layout accounting but are not exposed as source-addressable retained blocks until whole-block source mapping is safe.
+
+- RCM `src/ctx_to_lora/vllm_plugins/hyperkv/`, `pyproject.toml`, and plugin tests — scenarios 4, 5, 7, 8, 9, 10; implemented the out-of-tree HyperKV plugin, strict config parsing, reasoning policy, checkpoint compatibility checks, worker materializer, and entry-point registration. Commit: `76e55dcf feat(vllm): add hyperkv dynamic kv plugin`.
+
+- RCM `scripts/smoke/vllm_hyperkv_materialization.py`, `scripts/.lat-md/index.md`, and HyperKV materializer metrics hooks — scenarios 4, 10; added standalone V1 vLLM smoke with JSONL materialization metrics and summary artifacts. Commit: `bcb690e2 feat(vllm): add hyperkv materialization smoke`.
+
+```text
+Slurm/H100 smoke artifact: /home/rujikorn_sakana_ai/research/reasoning-compression-machine/tmp/vllm-hyperkv-smoke/qwen3-06b-source32/summary.json
+materialization_event_count=4, generated_token_count=192, materialization_reusable_kv_blocks_estimate=4, tokens_per_second=22.4367
+```
+
 ## Phase 0: Approval and baseline audit
 
 - [x] Task: Confirm the approved spec decisions are captured.
@@ -184,7 +197,7 @@ ModelRunnerOutput.kv_materialization_results
 
 ## Phase 4: RCM HyperKV plugin package
 
-- [ ] Task: Add RCM plugin package skeleton.
+- [x] Task: Add RCM plugin package skeleton.
   - Repo: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine`.
   - New package candidate: `src/ctx_to_lora/vllm_plugins/hyperkv/`.
   - Files:
@@ -196,12 +209,12 @@ ModelRunnerOutput.kv_materialization_results
     - `state.py` per-request incremental HyperKV state;
     - `metrics.py` metadata helpers.
   - Scenarios: 4, 5, 7, 8, 9, 10.
-- [ ] Task: Add plugin entry-point registration.
+- [x] Task: Add plugin entry-point registration.
   - File: RCM `pyproject.toml` or the project’s current packaging entry point surface after audit.
   - Register through `vllm.general_plugins` first.
   - Ensure registration is cheap and does not load checkpoints at import/registration time.
   - Scenarios: 7, 9.
-- [ ] Task: Implement strict HyperKV plugin config parsing.
+- [x] Task: Implement strict HyperKV plugin config parsing.
   - File: `src/ctx_to_lora/vllm_plugins/hyperkv/config.py`.
   - Required fields include materializer name, checkpoint path, `reasoning_chunk_tokens`, `num_gen_kv_tokens_per_ctx`, `cache_logical_size`, live-text position mode, reasoning marker IDs, chunk prefix/suffix IDs, live tail, and block-alignment policy.
   - Validation:
@@ -210,7 +223,7 @@ ModelRunnerOutput.kv_materialization_results
     - chunk/source span settings must permit block-aligned materialization;
     - failure policy is fail-fast.
   - Scenarios: 5, 8, 9.
-- [ ] Task: Implement `HyperKVReasoningPolicy`.
+- [x] Task: Implement `HyperKVReasoningPolicy`.
   - File: `src/ctx_to_lora/vllm_plugins/hyperkv/policy.py`.
   - Requirements:
     - prompt KV is never compressed;
@@ -221,7 +234,7 @@ ModelRunnerOutput.kv_materialization_results
     - retain configured live generated tail;
     - emit `KVMaterializationIntent(commit_mode="barrier")` with materializer args and metadata.
   - Scenarios: 4, 5, 6, 8.
-- [ ] Task: Implement HyperKV checkpoint/modulator loader.
+- [x] Task: Implement HyperKV checkpoint/modulator loader.
   - File: `src/ctx_to_lora/vllm_plugins/hyperkv/checkpoint.py`.
   - Requirements:
     - load only modulator/context-encoder components needed for compression where possible;
@@ -229,7 +242,7 @@ ModelRunnerOutput.kv_materialization_results
     - validate base model identity, layer count, KV heads, head dim, dtype support, blockwise causal-token support, `num_gen_kv_tokens_per_ctx`, and cache logical size support;
     - lazy-load per worker/materializer, not at plugin registration.
   - Scenarios: 4, 9.
-- [ ] Task: Implement `HyperKVSyncMaterializer`.
+- [x] Task: Implement `HyperKVSyncMaterializer`.
   - File: `src/ctx_to_lora/vllm_plugins/hyperkv/materializer.py`.
   - Requirements:
     - obtain source token IDs from `KVMaterializationContext`;
@@ -240,14 +253,14 @@ ModelRunnerOutput.kv_materialization_results
     - write generated K/V through the core target writer;
     - return metadata including checkpoint identity, compression path, chunk index, source span, target token count, cache logical size, latency, and memory/speed snapshots.
   - Scenarios: 4, 8, 10.
-- [ ] Task: Add RCM plugin tests.
+- [x] Task: Add RCM plugin tests.
   - Candidate files: `tests/test_vllm_hyperkv_plugin_config.py`, `tests/test_vllm_hyperkv_policy.py`, and materializer smoke tests gated for GPU if needed.
   - Test only meaningful behavior: config validation, marker/holdback/block-alignment policy decisions, unsupported checkpoint/config failures, and fake context materializer wiring.
   - Scenarios: 5, 8, 9.
 
 ## Phase 5: Standalone vLLM smoke and RCM eval backend
 
-- [ ] Task: Add a standalone smoke script for vLLM HyperKV materialization.
+- [x] Task: Add a standalone smoke script for vLLM HyperKV materialization.
   - Repo decision after audit: either RCM `scripts/smoke/vllm_hyperkv_materialization.py` or a temporary `.pi-tmp/` script for early manual validation before committing a reusable smoke.
   - Requirements:
     - instantiate vLLM fork with plugin enabled;
@@ -283,14 +296,14 @@ ModelRunnerOutput.kv_materialization_results
     - compression target KV tokens/sec;
     - barrier wait milliseconds.
   - Scenarios: 10.
-- [ ] Task: Add request/global token/sec metrics for smoke/eval artifacts.
+- [~] Task: Add request/global token/sec metrics for smoke/eval artifacts.
   - Candidate owner: RCM smoke/eval layer, with core timestamps from materialization events.
   - Metrics:
     - end-to-end request tokens/sec including stalls;
     - decode tokens/sec excluding compression when feasible;
     - batch/global tokens/sec while materialization jobs are active.
   - Scenarios: 10.
-- [ ] Task: Document that CUDA free memory may not increase because vLLM preallocates KV pools.
+- [~] Task: Document that CUDA free memory may not increase because vLLM preallocates KV pools.
   - Files: track docs and any user-facing smoke/eval README created for the feature.
   - Canonical memory-savings metric: reusable KV blocks/bytes, with CUDA snapshots as supplementary evidence.
   - Scenarios: 10.
@@ -307,13 +320,13 @@ ModelRunnerOutput.kv_materialization_results
     - `.venv/bin/python -m pytest tests/v1/kv_layout -q --confcutdir=tests/v1/kv_layout` for local-safe tests.
     - Slurm/H100 for worker/scheduler tests that instantiate CUDA/vLLM runtime:
       `srun --partition=a3 --time=1-00:00:00 --gpus=1 /usr/bin/env PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m pytest tests/v1/kv_layout -q --confcutdir=tests/v1/kv_layout`
-- [ ] Task: Run RCM static checks/tests for plugin/eval files.
+- [~] Task: Run RCM static checks/tests for plugin/eval files.
   - Command template from `/home/rujikorn_sakana_ai/research/reasoning-compression-machine`:
     - `uv run ruff check <touched RCM paths>` if project tooling supports it.
     - `uv run python -m compileall -q <touched RCM paths>`.
     - `uv run pytest <targeted RCM tests> -q`.
   - Use Slurm/H100 for GPU materializer/eval smoke tests.
-- [ ] Task: Run standalone HyperKV vLLM smoke under Slurm/H100.
+- [x] Task: Run standalone HyperKV vLLM smoke under Slurm/H100.
   - Command to finalize after smoke script path is chosen.
   - Must include `PATH="$PWD/.venv/bin:$PATH"` for vLLM fork jobs so `ninja` is visible when needed.
   - Required evidence: at least one materialization commit, output text, memory snapshots, TPS metrics.
@@ -323,8 +336,8 @@ ModelRunnerOutput.kv_materialization_results
 
 ## Phase 8: Review, docs, and commits
 
-- [ ] Task: Update `plan.md` Change evidence after each meaningful implementation slice.
-- [ ] Task: Keep `resume.md` current after each work chunk and before context compaction.
+- [~] Task: Update `plan.md` Change evidence after each meaningful implementation slice.
+- [~] Task: Keep `resume.md` current after each work chunk and before context compaction.
 - [ ] Task: Update vLLM design docs if core API shape changes.
   - Candidate file: `docs/design/async_dynamic_kv_layout.md` or a new phase-2 design note if clearer.
 - [ ] Task: Update RCM `.lat-md/` docs if new plugin/eval modules are added.

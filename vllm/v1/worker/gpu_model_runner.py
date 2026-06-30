@@ -137,7 +137,6 @@ from vllm.v1.attention.backends.utils import (
     reorder_batch_to_split_decodes_and_prefills,
 )
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.kv_layout.interfaces import KVMaterializationResult
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -152,6 +151,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.kv_layout.interfaces import KVMaterializationResult
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -168,7 +168,6 @@ from vllm.v1.outputs import (
     make_empty_encoder_model_runner_output,
 )
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
-from vllm.v1.worker.kv_materialization import KVWorkerMaterializationExecutor
 from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm.v1.sample.logits_processor.interface import LogitsProcessor
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -203,6 +202,7 @@ from vllm.v1.worker.gpu.pool.late_interaction_runner import LateInteractionRunne
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
+from vllm.v1.worker.kv_materialization import KVWorkerMaterializationExecutor
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
@@ -1126,6 +1126,8 @@ class GPUModelRunner(
                 executor.cleanup_request(req_id)
 
         commands = scheduler_output.kv_materialization_commands
+        if self.use_async_scheduling and (commands or executor is not None):
+            self.input_batch.update_async_output_token_ids()
         if commands:
             executor = self._get_kv_materialization_executor()
             self._pending_kv_materialization_results.extend(
@@ -1145,7 +1147,7 @@ class GPUModelRunner(
 
     @staticmethod
     def _empty_output_with_kv_materialization_results(
-        results: tuple[KVMaterializationResult, ...]
+        results: tuple[KVMaterializationResult, ...],
     ) -> ModelRunnerOutput:
         if not results:
             return EMPTY_MODEL_RUNNER_OUTPUT
@@ -3834,9 +3836,7 @@ class GPUModelRunner(
         positions based on the committed visible KV length, but the model still
         receives logical positions based on the full transcript cursor.
         """
-        positions = (
-            num_computed_tokens[req_indices].to(torch.int64) + query_positions
-        )
+        positions = num_computed_tokens[req_indices].to(torch.int64) + query_positions
         kv_slot_positions = (
             kv_visible_tokens[req_indices].to(torch.int64) + query_positions
         )
@@ -4487,7 +4487,11 @@ class GPUModelRunner(
 
             # In case of PP with kv transfer, we need to pass through the
             # kv_connector_output
-            if kv_connector_output and kv_connector_output.is_empty() and not kv_results:
+            if (
+                kv_connector_output
+                and kv_connector_output.is_empty()
+                and not kv_results
+            ):
                 return EMPTY_MODEL_RUNNER_OUTPUT
 
             output = copy(EMPTY_MODEL_RUNNER_OUTPUT)

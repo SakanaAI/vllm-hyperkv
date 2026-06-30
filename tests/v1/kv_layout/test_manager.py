@@ -239,7 +239,9 @@ def test_materialization_rejects_uncommitted_source_token_budget() -> None:
 
     with pytest.raises(ValueError, match="max_uncommitted_source_tokens"):
         manager.start_materialization(
-            request, intent, kv_manager  # type: ignore[arg-type]
+            request,
+            intent,
+            kv_manager,  # type: ignore[arg-type]
         )
 
     assert kv_manager.reserved_history == []
@@ -271,7 +273,9 @@ def test_overlap_materialization_commits_target_after_success() -> None:
         reason="unit-test",
     )
     job = manager.start_materialization(
-        request, intent, kv_manager  # type: ignore[arg-type]
+        request,
+        intent,
+        kv_manager,  # type: ignore[arg-type]
     )
 
     source_block = kv_manager.rows[0][1]
@@ -290,7 +294,8 @@ def test_overlap_materialization_commits_target_after_success() -> None:
         )
     )
     failed = manager.poll_materialization_results(
-        {request.request_id: request}, kv_manager  # type: ignore[arg-type]
+        {request.request_id: request},
+        kv_manager,  # type: ignore[arg-type]
     )
 
     state = request.dynamic_kv_state
@@ -331,7 +336,9 @@ def test_worker_materialization_command_commits_after_worker_result() -> None:
         reason="unit-test",
     )
     job = manager.start_materialization(
-        request, intent, kv_manager  # type: ignore[arg-type]
+        request,
+        intent,
+        kv_manager,  # type: ignore[arg-type]
     )
 
     commands = manager.take_pending_worker_commands()
@@ -358,6 +365,71 @@ def test_worker_materialization_command_commits_after_worker_result() -> None:
     assert request.dynamic_kv_state.materialized_segments[-1].producer_metadata == {
         "worker": True
     }
+
+
+def test_non_block_aligned_materialized_tail_does_not_register_raw_source() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "barrier",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    materializer_name = f"worker_{uuid4().hex}"
+    materializer = DummyWorkerMaterializer(materializer_name)
+    KVLayoutRegistry.register_worker_materializer(
+        materializer_name, lambda: materializer
+    )
+    job = manager.start_materialization(
+        request,  # type: ignore[arg-type]
+        KVMaterializationIntent(
+            request_id=request.request_id,
+            base_epoch=0,
+            source_span=LogicalTokenSpan(12, 16),
+            target_token_count=1,
+            producer_name=materializer_name,
+            commit_mode="barrier",
+            reason="unit-test",
+        ),
+        kv_manager,
+    )
+    manager.handle_materialization_results(
+        (
+            KVMaterializationResult(
+                job_id=job.job_id,
+                request_id=request.request_id,
+                status="success",
+            ),
+        ),
+        {request.request_id: request},
+        kv_manager,  # type: ignore[arg-type]
+    )
+    state = request.dynamic_kv_state
+    assert state.visible_token_count == 13
+    assert [block.block_id for block in kv_manager.rows[0]] == [0, 1, 2, 100]
+
+    appended_block = KVCacheBlock(block_id=200, ref_cnt=1)
+    kv_manager.rows = (kv_manager.rows[0] + [appended_block],)
+    manager.on_tokens_scheduled(
+        request,  # type: ignore[arg-type]
+        old_computed_token_count=16,
+        new_computed_token_count=20,
+        current_blocks=KVCacheBlocks(kv_manager.rows),
+    )
+
+    assert state.visible_token_count == 17
+    assert 4 not in state.logical_block_to_blocks
+    assert 4 in state.retained_logical_blocks
+    assert 4 not in state.make_context(20).retained_logical_blocks
+    assert [block.block_id for block in state.visible_blocks_by_group[0]] == [
+        0,
+        1,
+        2,
+        100,
+        200,
+    ]
 
 
 def test_barrier_materialization_blocks_only_the_active_request() -> None:
@@ -471,7 +543,9 @@ def test_stale_materialization_result_releases_reserved_blocks() -> None:
         reason="unit-test",
     )
     job = manager.start_materialization(
-        request, intent, kv_manager  # type: ignore[arg-type]
+        request,
+        intent,
+        kv_manager,  # type: ignore[arg-type]
     )
     source_block = kv_manager.rows[0][1]
     target_block = kv_manager.reserved_history[-1][0][0]
@@ -485,7 +559,8 @@ def test_stale_materialization_result_releases_reserved_blocks() -> None:
     )
 
     failed = manager.poll_materialization_results(
-        {request.request_id: request}, kv_manager  # type: ignore[arg-type]
+        {request.request_id: request},
+        kv_manager,  # type: ignore[arg-type]
     )
 
     assert failed == ()
@@ -520,7 +595,9 @@ def test_failed_materialization_result_requests_failure_and_keeps_raw() -> None:
         reason="unit-test",
     )
     job = manager.start_materialization(
-        request, intent, kv_manager  # type: ignore[arg-type]
+        request,
+        intent,
+        kv_manager,  # type: ignore[arg-type]
     )
     producer.results.append(
         KVMaterializationResult(
@@ -532,7 +609,8 @@ def test_failed_materialization_result_requests_failure_and_keeps_raw() -> None:
     )
 
     failed = manager.poll_materialization_results(
-        {request.request_id: request}, kv_manager  # type: ignore[arg-type]
+        {request.request_id: request},
+        kv_manager,  # type: ignore[arg-type]
     )
 
     assert failed == (request.request_id,)

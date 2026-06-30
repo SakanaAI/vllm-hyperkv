@@ -1,79 +1,311 @@
-# Track Plan: synchronous HyperKV materialization
+# Track Plan: Synchronous HyperKV Materialization for vLLM Generation
 
-> Status markers: `[ ]` not started, `[~]` in progress, `[x]` done
->
-> Use the approved `spec.md` as the behavior contract. Each implementation step should trace back to accepted behaviors and scenario examples.
->
-> This must be a concrete implementation plan that a future agent can execute without chat history or current-session context. Prefer exact repo-relative paths, modules, functions, commands, data contracts, ownership boundaries, and verification gates. Avoid vague tasks such as “update code” or “fix tests”; if discovery is required, write an explicit discovery task with the decision it must produce.
->
-> Implementation should be non-interactive. Resolve ambiguity during audit/spec/plan drafting, not after coding starts.
->
-> Precise review requirement: maintain a running **Change evidence** section in this `plan.md` as you implement.
-> - include touched file paths
-> - include minimal code snippets/excerpts (with a bit of surrounding context)
-> - note which behavior/scenario each snippet satisfies
-> - keep it lean: snippets, not whole files
+Status: draft pending Tan approval.
+
+Use `spec.md` as the behavior contract. Do not implement until this plan is approved.
+
+This track spans two repos:
+
+- vLLM fork: `/home/rujikorn_sakana_ai/research/vllm-hyperkv`
+  - Owns generic core contracts, registry, scheduler/worker transport, worker-local materialization executor, and safe KV block writer.
+- RCM repo: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine`
+  - Owns HyperKV plugin implementation, checkpoint/config loading, reasoning-aware policy, and eval/smoke integration.
+
+Keep the dependency direction one-way: RCM imports vLLM dynamic-KV contracts; vLLM imports no RCM code.
 
 ## Change evidence (paths + snippets)
 
-Append entries as you go. Suggested format:
+Append entries during implementation. Every entry must map to scenarios in `spec.md`.
 
-- `path/to/file.ext` — short note (why / which scenario)
+Suggested format:
+
+- `path/to/file.py` — scenario(s), short note.
 
 ```text
-<minimal excerpt here>
+<minimal excerpt only>
 ```
 
-## Evidence (optional, milestone-only)
+## Phase 0: Approval and baseline audit
 
-If you want reproducible proof-of-work, keep concise evidence notes under:
+- [~] Task: Confirm the approved spec decisions are captured.
+  - File: `.conductor/tracks/synchronous-hyperkv-mate_20260630/spec.md`
+  - Decisions captured: original live-text positions first; both HyperKV cache logical size modes; blockwise causal-token target; block-aligned source spans by delaying; in-process worker-local materializer; fail-fast materialization failure; standalone smoke before RCM eval; batch requests functional; no global barrier; VRAM/TPS metrics; HyperKV out-of-tree plugin.
+- [ ] Task: Get explicit approval for this implementation plan before coding.
+- [ ] Task: Audit the current vLLM worker output/result path and record exact result-carrier files in Change evidence.
+  - Starting files: `vllm/v1/worker/gpu_model_runner.py`, `vllm/v1/outputs.py`, `vllm/v1/core/sched/scheduler.py`, `vllm/v1/core/sched/output.py`.
+  - Decision to produce: where `KVMaterializationResult` should travel from worker to scheduler without abusing token-output structures.
+- [ ] Task: Audit the current RCM HyperKV checkpoint/load path and record exact callable boundaries in Change evidence.
+  - Starting files: `src/ctx_to_lora/eval/interleaved_hyperkv.py`, `src/ctx_to_lora/modeling/hypernet/modulator_kv.py`, `src/ctx_to_lora/modeling/hypernet/components/hyperkv.py`, model/checkpoint loading helpers under `src/ctx_to_lora/modeling/`.
+  - Decision to produce: minimal modulator/context-encoder load path for a worker materializer without loading a second base model.
 
-- `./evidence/`
+## Phase 1: Generic core contracts and registry in vLLM
 
-Capture only key checkpoints:
-- baseline/setup established
-- problem reproduced (failing test / failing command output)
-- fix applied
-- final verification
+- [ ] Task: Extend `vllm/v1/kv_layout/interfaces.py` with worker-materialization contracts.
+  - Add dataclasses/protocols with precise validation:
+    - `KVCacheGeometry` or equivalent cache shape/dtype/device descriptor.
+    - `KVMaterializationCommand` if distinct from `KVMaterializationJob` for scheduler-to-worker transport.
+    - `KVMaterializationContext` exposing request/job IDs, source logical span, source token IDs, target spans/writer, cache geometry, model identity, dtype/device, and materializer args.
+    - `KVTargetBlockWriter` protocol or concrete writer facade.
+    - `KVWorkerMaterializer` protocol with `name`, `supports(...)`, `submit(...)` or `start(...)`, `poll(...)`, `cancel(...)`, and `cleanup_request(...)` semantics.
+    - `KVRuntimeMemorySnapshot` and `KVMaterializationPerformanceStats` or equivalent metrics payload.
+  - Scenarios: 1, 3, 7, 10.
+- [ ] Task: Decide whether to retire scheduler-side `KVSegmentProducer` for real materialization or keep it only for compatibility tests.
+  - Preferred direction: one canonical worker-materializer path for materialization jobs; update dummy lifecycle tests to use fake worker materializers where feasible.
+  - Files: `vllm/v1/kv_layout/interfaces.py`, `vllm/v1/kv_layout/manager.py`, `tests/v1/kv_layout/test_manager.py`.
+  - Scenarios: 1, 2, 7.
+- [ ] Task: Extend `vllm/v1/kv_layout/registry.py` with `register_worker_materializer(...)`, `get_worker_materializer(...)`, and `registered_worker_materializers()`.
+  - Preserve re-entrant same-object registration and deterministic conflicting duplicate failure.
+  - Keep names generic; no HyperKV-specific core names.
+  - Scenarios: 7.
+- [ ] Task: Add registry/config tests.
+  - Files: `tests/v1/kv_layout/test_config.py`, `tests/v1/kv_layout/test_manager.py` or new `tests/v1/kv_layout/test_registry.py` if cleaner.
+  - Prove unknown materializer fails, duplicate registration semantics, and request configs can carry materializer names through `policy_args` or approved materializer field.
+  - Scenarios: 7, 9.
 
-## Phase 1: Scope / impact alignment
-- [ ] Task: Confirm the approved spec captures the required acceptance criteria, expected behaviors, and scenario examples
-- [ ] Task: Identify affected modules / files / boundaries with repo-relative paths and short ownership notes
-- [ ] Task: Choose the verification approach for each behavior slice, including exact commands when known
-- [ ] Task: Resolve all remaining ambiguity before implementation starts; convert unknown paths/commands into explicit discovery tasks
+## Phase 2: Scheduler and layout-manager transport for worker jobs
 
-## Phase 2: Behavior-driven implementation
-- [ ] Task: Identify the next behavior slice from the approved scenarios and name the exact files/modules expected to change
-- [ ] Task: Write failing tests first when feasible for the current behavior slice (only tests that prove an approved behavior; no testing for its own sake)
-- [ ] Task: Link each new/changed test to an approved behavior/scenario (record mapping in Change evidence; when `.lat-md/` exists, prefer `@lat:` refs to a test-spec section per the `lat-md` skill)
-- [ ] Task: Implement the minimum change needed to satisfy the approved behavior; name the function/class/entrypoint being changed when known
-- [ ] Task (when `.lat-md/` exists): Update the relevant `.lat-md/` sections and add/adjust `@lat:` anchors near touched entrypoints (follow the `lat-md` skill)
-- [ ] Task: Update **Change evidence** (paths + snippets) for this behavior slice
-- [ ] Task: Refactor while preserving the approved behavior and keeping tests green
-- [ ] Task: Repeat for remaining behavior slices
+- [ ] Task: Refactor `DynamicKVLayoutManager.start_materialization(...)` into a create/dispatch lifecycle.
+  - File: `vllm/v1/kv_layout/manager.py`.
+  - Requirements:
+    - validate intent;
+    - lease source blocks;
+    - reserve target blocks;
+    - create `KVMaterializationJob` / command;
+    - mark job pending worker dispatch;
+    - do not mutate visible layout until worker success result is validated.
+  - Scenarios: 1, 2, 4, 7.
+- [ ] Task: Add pending worker materialization commands to scheduler output.
+  - Files: `vllm/v1/core/sched/output.py`, `vllm/v1/core/sched/scheduler.py`.
+  - Requirements:
+    - command includes job ID, request ID, base epoch, source span, source/target physical spans, target token count, materializer name, materializer args, and cache/position metadata;
+    - command is sent only to the worker that owns the request state;
+    - command is not resent after worker acknowledgement unless retry semantics are explicitly added.
+  - Scenarios: 1, 2.
+- [ ] Task: Add worker result ingestion in scheduler.
+  - Files: `vllm/v1/core/sched/scheduler.py` plus the audited worker-output carrier.
+  - Requirements:
+    - validate request ID, job ID, base epoch, and active job state;
+    - commit success at scheduler boundary;
+    - fail request by default on materializer failure;
+    - release source/target resources on failure/stale/abort/preemption;
+    - record materialization metrics and memory/speed payloads.
+  - Scenarios: 2, 3, 4, 9, 10.
+- [ ] Task: Preserve per-request barrier semantics with batch requests.
+  - Files: `vllm/v1/core/sched/scheduler.py`, `vllm/v1/kv_layout/manager.py`.
+  - Requirements:
+    - affected request is skipped while a barrier job is pending;
+    - independent requests remain schedulable;
+    - no global barrier flag is introduced;
+    - one worker may queue multiple request jobs without scheduler state corruption.
+  - Scenarios: 6.
+- [ ] Task: Add scheduler tests for command dispatch, result commit/failure/stale cleanup, and batch request behavior.
+  - Files: `tests/v1/kv_layout/test_scheduler_integration.py`, `tests/v1/kv_layout/test_manager.py`.
+  - Scenarios: 1, 2, 3, 6, 9.
 
-## Phase 3: Verification
-- [ ] Task: Run targeted automated verification for touched behavior slices
-- [ ] Task: Run the smallest meaningful repo checks (tests / lint / typecheck / build) for touched areas
-- [ ] Task (when `.lat-md/` exists): Run `lat check` (use `lat --dir <subproject-root> check` when working in a subtree that has its own `.lat-md/`; follow the `lat-md` skill)
-- [ ] Task: Perform manual verification for user-visible or operational behavior (if relevant)
-- [ ] Task (optional): If evidence artifacts exist, verify they still match the final commands/results and update stale excerpts.
+## Phase 3: Worker-local executor and safe KV target writer in vLLM
 
-## Phase 4: Review
-- [ ] Task: Review implementation against the approved `spec.md` behaviors and scenarios
-- [ ] Task: Confirm every new/changed test maps to an approved behavior/scenario (delete or rewrite anything that doesn’t)
-- [ ] Task: Review implementation against the approved `plan.md` and note any scope drift
-- [ ] Task: Ensure **Change evidence** is sufficient for precise review (paths + snippets map to scenarios)
-- [ ] Task: Run `codex-review.sh` with the relevant `spec.md`, `plan.md`, `resume.md`, and Change evidence context
-- [ ] Task: Fix straightforward review findings and rerun targeted verification if needed
-- [ ] Task: Record review outcome in `resume.md` (`pass`, `pass with minor notes`, or `fail`)
+- [ ] Task: Add a core-owned target-block writer/view.
+  - New file candidate: `vllm/v1/worker/kv_block_writer.py`.
+  - Requirements:
+    - wrap reserved target block IDs and vLLM KV cache tensors;
+    - validate layer count, KV head count, head dim, dtype, device, block size, target token count, cache group count, and final partial block behavior;
+    - write generated K/V tensors into target blocks;
+    - zero unused final-block slots deterministically;
+    - expose no allocator/free/rewrite methods.
+  - Scenarios: 2, 3, 7.
+- [ ] Task: Add a worker-local materialization executor.
+  - New file candidate: `vllm/v1/worker/kv_materialization.py`.
+  - Requirements:
+    - own materializer instances resolved through `KVLayoutRegistry.get_worker_materializer(...)`;
+    - accept commands from scheduler output;
+    - build `KVMaterializationContext` using worker `CachedRequestState`, token slices, cache geometry, and target writer;
+    - run one active materialization job per worker initially and queue additional jobs;
+    - use a worker-local background executor/thread and CUDA stream/event when needed so independent requests remain functional;
+    - poll completion without global CUDA synchronization in the normal decode loop;
+    - convert exceptions into failed `KVMaterializationResult` objects;
+    - cleanup per-request materializer state on finish/abort/preemption.
+  - Scenarios: 1, 2, 3, 6, 7, 10.
+- [ ] Task: Integrate materialization executor into `GPUModelRunner`.
+  - File: `vllm/v1/worker/gpu_model_runner.py`.
+  - Requirements:
+    - apply scheduler materialization commands before/around attention metadata preparation as appropriate;
+    - keep token lookup from full transcript;
+    - keep `positions` as original/logical for live generated tokens;
+    - keep compact `kv_slot_positions` for cache slots;
+    - include worker materialization results in model-runner output;
+    - ensure finished/preempted requests call materializer cleanup.
+  - Scenarios: 1, 2, 6, 7.
+- [ ] Task: Add worker/writer tests.
+  - Files: `tests/v1/kv_layout/test_worker_contracts.py` and new `tests/v1/kv_layout/test_kv_block_writer.py` if useful.
+  - Tests:
+    - good deterministic fake write succeeds;
+    - wrong layer/head/head_dim/dtype/device/length fails;
+    - source token IDs are sliced from `CachedRequestState` by logical span;
+    - executor queues jobs and returns results;
+    - cleanup drops per-request state.
+  - Scenarios: 2, 3, 6, 7.
 
-## Phase 5: Completion sync
-- [ ] Task: Ensure `spec.md`, `plan.md`, and `resume.md` reflect final reality
-- [ ] Task (when `.lat-md/` exists): Append/update test specs in `.lat-md/tests.md` (or the relevant module’s `.lat-md/tests.md`) and ensure each new/changed test has a corresponding `@lat:` reference (follow the `lat-md` skill)
-- [ ] Task: Best-effort sync project docs (`project.md`, `tech-stack.md`, `workflow.md`) if the track changed them
-- [ ] Task: Mark track complete in `.conductor/tracks.md`
+## Phase 4: RCM HyperKV plugin package
 
-## Notes
+- [ ] Task: Add RCM plugin package skeleton.
+  - Repo: `/home/rujikorn_sakana_ai/research/reasoning-compression-machine`.
+  - New package candidate: `src/ctx_to_lora/vllm_plugins/hyperkv/`.
+  - Files:
+    - `__init__.py` registration entrypoint;
+    - `config.py` strict config dataclasses/parsing;
+    - `policy.py` reasoning-aware `HyperKVReasoningPolicy`;
+    - `materializer.py` `HyperKVSyncMaterializer`;
+    - `checkpoint.py` checkpoint/modulator loading and compatibility checks;
+    - `state.py` per-request incremental HyperKV state;
+    - `metrics.py` metadata helpers.
+  - Scenarios: 4, 5, 7, 8, 9, 10.
+- [ ] Task: Add plugin entry-point registration.
+  - File: RCM `pyproject.toml` or the project’s current packaging entry point surface after audit.
+  - Register through `vllm.general_plugins` first.
+  - Ensure registration is cheap and does not load checkpoints at import/registration time.
+  - Scenarios: 7, 9.
+- [ ] Task: Implement strict HyperKV plugin config parsing.
+  - File: `src/ctx_to_lora/vllm_plugins/hyperkv/config.py`.
+  - Required fields include materializer name, checkpoint path, `reasoning_chunk_tokens`, `num_gen_kv_tokens_per_ctx`, `cache_logical_size`, live-text position mode, reasoning marker IDs, chunk prefix/suffix IDs, live tail, and block-alignment policy.
+  - Validation:
+    - `cache_logical_size` is `compressed` or `original`;
+    - live-text position mode must be original/raw for phase 2;
+    - chunk/source span settings must permit block-aligned materialization;
+    - failure policy is fail-fast.
+  - Scenarios: 5, 8, 9.
+- [ ] Task: Implement `HyperKVReasoningPolicy`.
+  - File: `src/ctx_to_lora/vllm_plugins/hyperkv/policy.py`.
+  - Requirements:
+    - prompt KV is never compressed;
+    - only generated reasoning spans are eligible;
+    - delay until block-aligned source span is available;
+    - hold back trailing marker prefixes;
+    - stop after full reasoning-end marker;
+    - retain configured live generated tail;
+    - emit `KVMaterializationIntent(commit_mode="barrier")` with materializer args and metadata.
+  - Scenarios: 4, 5, 6, 8.
+- [ ] Task: Implement HyperKV checkpoint/modulator loader.
+  - File: `src/ctx_to_lora/vllm_plugins/hyperkv/checkpoint.py`.
+  - Requirements:
+    - load only modulator/context-encoder components needed for compression where possible;
+    - avoid second full base model copy unless audit proves unavoidable;
+    - validate base model identity, layer count, KV heads, head dim, dtype support, blockwise causal-token support, `num_gen_kv_tokens_per_ctx`, and cache logical size support;
+    - lazy-load per worker/materializer, not at plugin registration.
+  - Scenarios: 4, 9.
+- [ ] Task: Implement `HyperKVSyncMaterializer`.
+  - File: `src/ctx_to_lora/vllm_plugins/hyperkv/materializer.py`.
+  - Requirements:
+    - obtain source token IDs from `KVMaterializationContext`;
+    - wrap source tokens with configured prefix/suffix;
+    - compute context features via plugin-owned `ctx_encoder`/modulator inside the worker;
+    - maintain per-request `IncrementalHyperKVState` for blockwise causal-token mode;
+    - support `cache_logical_size="compressed"` and `"original"` while keeping live text original;
+    - write generated K/V through the core target writer;
+    - return metadata including checkpoint identity, compression path, chunk index, source span, target token count, cache logical size, latency, and memory/speed snapshots.
+  - Scenarios: 4, 8, 10.
+- [ ] Task: Add RCM plugin tests.
+  - Candidate files: `tests/test_vllm_hyperkv_plugin_config.py`, `tests/test_vllm_hyperkv_policy.py`, and materializer smoke tests gated for GPU if needed.
+  - Test only meaningful behavior: config validation, marker/holdback/block-alignment policy decisions, unsupported checkpoint/config failures, and fake context materializer wiring.
+  - Scenarios: 5, 8, 9.
 
-- Draft implementation plan scaffold only. Replace after `spec.md` is approved.
+## Phase 5: Standalone vLLM smoke and RCM eval backend
+
+- [ ] Task: Add a standalone smoke script for vLLM HyperKV materialization.
+  - Repo decision after audit: either RCM `scripts/smoke/vllm_hyperkv_materialization.py` or a temporary `.pi-tmp/` script for early manual validation before committing a reusable smoke.
+  - Requirements:
+    - instantiate vLLM fork with plugin enabled;
+    - run a tiny Countdown-like prompt;
+    - force at least one block-aligned compression event;
+    - assert at least one successful materialization commit;
+    - write a small JSON artifact with decoded text, materialization events, memory snapshots, and TPS metrics.
+  - Scenarios: 4, 10.
+- [ ] Task: Add an RCM vLLM eval backend for Countdown/LinSys/AIME.
+  - Repo: RCM.
+  - Candidate files after audit: `src/ctx_to_lora/eval/vllm_dynamic_kv_eval.py`, `src/ctx_to_lora/eval/runner.py`, `src/ctx_to_lora/eval/request.py`, `scripts/run_eval.py` only if CLI/config routing needs it.
+  - Requirements:
+    - preserve existing decoded output and metric semantics;
+    - route generation through vLLM `LLM.generate` with `SamplingParams.extra_args["kv_memory"]`;
+    - reject unsupported checkpoint/eval combinations before launching long jobs;
+    - carry materialization metadata into decoded artifacts.
+  - Scenarios: 10.
+- [ ] Task: Add small eval fixtures/tests for artifact schema.
+  - Candidate files: RCM eval tests after audit.
+  - Prove decoded text/metrics/materialization metadata fields exist for a mocked or tiny vLLM backend.
+  - Scenarios: 10.
+
+## Phase 6: Observability and metrics
+
+- [ ] Task: Add core materialization memory/speed metrics payloads.
+  - Files: `vllm/v1/kv_layout/interfaces.py`, `vllm/v1/kv_layout/manager.py`, worker executor files.
+  - Metrics:
+    - source/target/net block counts;
+    - estimated reusable KV bytes before/after;
+    - CUDA free/total, allocated, reserved before/after;
+    - peak temporary memory if measurable;
+    - compression source tokens/sec;
+    - compression target KV tokens/sec;
+    - barrier wait milliseconds.
+  - Scenarios: 10.
+- [ ] Task: Add request/global token/sec metrics for smoke/eval artifacts.
+  - Candidate owner: RCM smoke/eval layer, with core timestamps from materialization events.
+  - Metrics:
+    - end-to-end request tokens/sec including stalls;
+    - decode tokens/sec excluding compression when feasible;
+    - batch/global tokens/sec while materialization jobs are active.
+  - Scenarios: 10.
+- [ ] Task: Document that CUDA free memory may not increase because vLLM preallocates KV pools.
+  - Files: track docs and any user-facing smoke/eval README created for the feature.
+  - Canonical memory-savings metric: reusable KV blocks/bytes, with CUDA snapshots as supplementary evidence.
+  - Scenarios: 10.
+
+## Phase 7: Verification
+
+- [ ] Task: Run fast vLLM static checks for touched core files.
+  - Command template from `/home/rujikorn_sakana_ai/research/vllm-hyperkv`:
+    - `git diff --check`
+    - `ruff check vllm/v1/kv_layout vllm/v1/core/sched vllm/v1/worker tests/v1/kv_layout`
+    - `.venv/bin/python -m compileall -q vllm/v1/kv_layout vllm/v1/core/sched vllm/v1/worker tests/v1/kv_layout`
+- [ ] Task: Run vLLM targeted tests.
+  - Command template:
+    - `.venv/bin/python -m pytest tests/v1/kv_layout -q --confcutdir=tests/v1/kv_layout` for local-safe tests.
+    - Slurm/H100 for worker/scheduler tests that instantiate CUDA/vLLM runtime:
+      `srun --partition=a3 --time=1-00:00:00 --gpus=1 /usr/bin/env PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m pytest tests/v1/kv_layout -q --confcutdir=tests/v1/kv_layout`
+- [ ] Task: Run RCM static checks/tests for plugin/eval files.
+  - Command template from `/home/rujikorn_sakana_ai/research/reasoning-compression-machine`:
+    - `uv run ruff check <touched RCM paths>` if project tooling supports it.
+    - `uv run python -m compileall -q <touched RCM paths>`.
+    - `uv run pytest <targeted RCM tests> -q`.
+  - Use Slurm/H100 for GPU materializer/eval smoke tests.
+- [ ] Task: Run standalone HyperKV vLLM smoke under Slurm/H100.
+  - Command to finalize after smoke script path is chosen.
+  - Must include `PATH="$PWD/.venv/bin:$PATH"` for vLLM fork jobs so `ninja` is visible when needed.
+  - Required evidence: at least one materialization commit, output text, memory snapshots, TPS metrics.
+- [ ] Task: Run tiny RCM eval smoke for Countdown/LinSys/AIME path after eval backend exists.
+  - Command to finalize after backend CLI/config is implemented.
+  - Required evidence: decoded artifacts and metrics JSON contain materialization metadata.
+
+## Phase 8: Review, docs, and commits
+
+- [ ] Task: Update `plan.md` Change evidence after each meaningful implementation slice.
+- [ ] Task: Keep `resume.md` current after each work chunk and before context compaction.
+- [ ] Task: Update vLLM design docs if core API shape changes.
+  - Candidate file: `docs/design/async_dynamic_kv_layout.md` or a new phase-2 design note if clearer.
+- [ ] Task: Update RCM `.lat-md/` docs if new plugin/eval modules are added.
+  - Follow the `lat-md` skill before editing lattice docs.
+- [ ] Task: Run `codex-review` on the final spec, plan, resume, touched files, and Change evidence.
+  - Review focus: core/plugin boundary, worker lifecycle safety, batch semantics, materializer writer safety, metrics, and tests mapping to scenarios.
+- [ ] Task: Fix straightforward review findings and rerun targeted verification.
+- [ ] Task: Commit in explicit-path, intent-split commits.
+  - vLLM core commits separate from RCM plugin/eval commits.
+  - Do not push unless Tan explicitly asks.
+- [ ] Task: Completion sync.
+  - Mark track complete only after implementation, verification, review, docs sync, and commits are done.
+  - Update `.conductor/tracks.md`, `metadata.json`, `resume.md`, and any relevant design docs.
+
+## Notes / implementation assumptions
+
+- The first worker executor may support one active materialization job per worker and queue additional jobs. This satisfies functional batch behavior without solving concurrent HyperKV compression scheduling in the first milestone.
+- Worker background execution should avoid global CUDA synchronization in the decode loop. If PyTorch/CUDA stream/thread behavior forces worker-global stalls, record evidence and stop for design review before hiding the limitation.
+- The RCM plugin registration function must be cheap and re-entrant. Heavy checkpoint loading belongs in the worker materializer, lazily on first use or explicit initialization.
+- `live_text_position_mode="compressed"` must fail cleanly in phase 2. Do not silently map it to raw/original positions.
+- For memory reporting, reusable KV bytes are more meaningful than CUDA free memory because vLLM preallocates KV cache blocks.

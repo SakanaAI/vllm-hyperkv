@@ -4,11 +4,17 @@
 
 from vllm.v1.kv_layout.config import KVMemoryConfig
 from vllm.v1.kv_layout.interfaces import (
+    KVCacheGeometry,
+    KVMaterializationCommand,
+    KVMaterializationContext,
     KVMaterializationIntent,
     KVMaterializationJob,
     KVMaterializationResult,
     KVRetentionPlan,
+    KVRuntimeMemorySnapshot,
+    KVTargetBlockWriter,
     KVVisibleSegment,
+    KVWorkerMaterializer,
     LogicalTokenSpan,
     PhysicalKVSpan,
 )
@@ -16,12 +22,18 @@ from vllm.v1.kv_layout.layout import VirtualBlockTable
 from vllm.v1.kv_layout.registry import KVLayoutRegistry
 
 __all__ = [
+    "KVCacheGeometry",
     "KVLayoutRegistry",
+    "KVMaterializationCommand",
+    "KVMaterializationContext",
     "KVMaterializationIntent",
     "KVMaterializationJob",
     "KVMaterializationResult",
     "KVMemoryConfig",
     "KVRetentionPlan",
+    "KVRuntimeMemorySnapshot",
+    "KVTargetBlockWriter",
+    "KVWorkerMaterializer",
     "KVVisibleSegment",
     "LogicalTokenSpan",
     "PhysicalKVSpan",

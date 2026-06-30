@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING
 
@@ -104,7 +104,7 @@ class DynamicKVLayoutManager:
         jobs_by_producer: dict[str, list[str]] = defaultdict(list)
         for job_id in job_ids:
             job_state = self._jobs.get(job_id)
-            if job_state is not None:
+            if job_state is not None and not job_state.use_worker_materializer:
                 jobs_by_producer[job_state.job.producer_name].append(job_id)
         for producer_name, producer_job_ids in jobs_by_producer.items():
             producer = self._producers.get(producer_name)
@@ -197,7 +197,10 @@ class DynamicKVLayoutManager:
             return None
         if request.num_computed_tokens <= request.num_prompt_tokens:
             return None
-        context = state.make_context(request.num_computed_tokens)
+        token_ids = tuple(
+            getattr(request, "all_token_ids", ())[: request.num_computed_tokens]
+        )
+        context = state.make_context(request.num_computed_tokens, token_ids=token_ids)
         return state.policy.add_tokens_decode(context)
 
     def validate_retention_plan(
@@ -282,7 +285,14 @@ class DynamicKVLayoutManager:
         ):
             raise ValueError("max_reserved_target_blocks exceeded")
 
-        producer = self._get_producer(intent.producer_name)
+        use_worker_materializer = KVLayoutRegistry.has_worker_materializer(
+            intent.producer_name
+        )
+        producer = (
+            None
+            if use_worker_materializer
+            else self._get_producer(intent.producer_name)
+        )
         target_blocks = kv_cache_manager.reserve_dynamic_blocks(target_block_count)
         self._reserved_target_blocks = reserved_after
         source_lease_acquired = False
@@ -307,17 +317,18 @@ class DynamicKVLayoutManager:
                 commit_mode=intent.commit_mode,
                 trigger_token_index=request.num_computed_tokens,
             )
-            if not producer.supports(job):
-                raise ValueError(
-                    f"KV materialization producer {producer.name!r} does not "
-                    f"support job {job.job_id}"
-                )
-            submitted_job_ids = tuple(producer.submit((job,)))
-            if submitted_job_ids and job.job_id not in submitted_job_ids:
-                raise ValueError(
-                    f"KV materialization producer {producer.name!r} did not "
-                    f"acknowledge job {job.job_id}"
-                )
+            if producer is not None:
+                if not producer.supports(job):
+                    raise ValueError(
+                        f"KV materialization producer {producer.name!r} does not "
+                        f"support job {job.job_id}"
+                    )
+                submitted_job_ids = tuple(producer.submit((job,)))
+                if submitted_job_ids and job.job_id not in submitted_job_ids:
+                    raise ValueError(
+                        f"KV materialization producer {producer.name!r} did not "
+                        f"acknowledge job {job.job_id}"
+                    )
         except Exception:
             if source_lease_acquired:
                 kv_cache_manager.release_dynamic_blocks(source_blocks)
@@ -330,6 +341,8 @@ class DynamicKVLayoutManager:
             source_logical_blocks=source_logical_blocks,
             source_blocks_by_group=source_blocks,
             target_blocks_by_group=target_blocks,
+            use_worker_materializer=use_worker_materializer,
+            worker_dispatched=not use_worker_materializer,
         )
         self._jobs[job.job_id] = job_state
         self._request_to_jobs[request.request_id].add(job.job_id)
@@ -340,12 +353,58 @@ class DynamicKVLayoutManager:
             state.stats.target_block_count += job_state.target_block_count
         return job
 
+    def take_pending_worker_commands(self) -> tuple[KVMaterializationJob, ...]:
+        commands: list[KVMaterializationJob] = []
+        for job_state in tuple(self._jobs.values()):
+            if not job_state.use_worker_materializer or job_state.worker_dispatched:
+                continue
+            job_state.worker_dispatched = True
+            commands.append(job_state.job)
+        return tuple(commands)
+
+    def handle_materialization_results(
+        self,
+        results: Sequence[KVMaterializationResult],
+        requests: Mapping[str, Request],
+        kv_cache_manager: KVCacheManager,
+    ) -> tuple[str, ...]:
+        failed_request_ids: list[str] = []
+        for result in results:
+            job_state = self._jobs.get(result.job_id)
+            if job_state is None:
+                continue
+            if result.request_id != job_state.job.request_id:
+                result = KVMaterializationResult(
+                    job_id=result.job_id,
+                    request_id=job_state.job.request_id,
+                    status="failed",
+                    error=(
+                        "materialization result request_id mismatch: "
+                        f"got {result.request_id!r}, expected "
+                        f"{job_state.job.request_id!r}"
+                    ),
+                    completed_time_s=result.completed_time_s,
+                )
+            request = requests.get(job_state.job.request_id)
+            if request is None or request.is_finished():
+                self._cleanup_job_state(
+                    job_state,
+                    kv_cache_manager,
+                    release_source_lease=True,
+                    release_target_blocks=True,
+                )
+                continue
+            if self._handle_materialization_result(
+                request, result, job_state, kv_cache_manager
+            ):
+                failed_request_ids.append(request.request_id)
+        return tuple(failed_request_ids)
+
     def poll_materialization_results(
         self,
         requests: Mapping[str, Request],
         kv_cache_manager: KVCacheManager,
     ) -> tuple[str, ...]:
-        failed_request_ids: list[str] = []
         results: list[KVMaterializationResult] = []
         for producer_name, producer in tuple(self._producers.items()):
             if not self._producer_to_jobs.get(producer_name):
@@ -366,24 +425,9 @@ class DynamicKVLayoutManager:
                         )
                     )
 
-        for result in results:
-            job_state = self._jobs.get(result.job_id)
-            if job_state is None:
-                continue
-            request = requests.get(job_state.job.request_id)
-            if request is None or request.is_finished():
-                self._cleanup_job_state(
-                    job_state,
-                    kv_cache_manager,
-                    release_source_lease=True,
-                    release_target_blocks=True,
-                )
-                continue
-            if self._handle_materialization_result(
-                request, result, job_state, kv_cache_manager
-            ):
-                failed_request_ids.append(request.request_id)
-        return tuple(failed_request_ids)
+        return self.handle_materialization_results(
+            tuple(results), requests, kv_cache_manager
+        )
 
     def backpressure_decision(self, request: Request) -> KVBackpressureDecision:
         state = request.dynamic_kv_state

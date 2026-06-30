@@ -137,6 +137,7 @@ from vllm.v1.attention.backends.utils import (
     reorder_batch_to_split_decodes_and_prefills,
 )
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.kv_layout.interfaces import KVMaterializationResult
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -167,6 +168,7 @@ from vllm.v1.outputs import (
     make_empty_encoder_model_runner_output,
 )
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+from vllm.v1.worker.kv_materialization import KVWorkerMaterializationExecutor
 from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm.v1.sample.logits_processor.interface import LogitsProcessor
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -517,6 +519,8 @@ class GPUModelRunner(
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
+        self.kv_materialization_executor: KVWorkerMaterializationExecutor | None = None
+        self._pending_kv_materialization_results: list[KVMaterializationResult] = []
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -1098,6 +1102,56 @@ class GPUModelRunner(
         """Zero the KV cache memory for the given block IDs."""
         if hasattr(self, "_kv_block_zeroer"):
             self._kv_block_zeroer.zero_block_ids(block_ids)
+
+    def _get_kv_materialization_executor(self) -> KVWorkerMaterializationExecutor:
+        if self.kv_materialization_executor is None:
+            model_name = getattr(self.model_config, "model", None)
+            self.kv_materialization_executor = KVWorkerMaterializationExecutor(
+                kv_caches=self.kv_caches,
+                block_size=self.cache_config.block_size,
+                device=self.device,
+                model_name=str(model_name) if model_name is not None else None,
+            )
+        return self.kv_materialization_executor
+
+    def _process_kv_materialization_commands(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        executor = self.kv_materialization_executor
+        cleanup_req_ids = set(scheduler_output.finished_req_ids)
+        if scheduler_output.preempted_req_ids:
+            cleanup_req_ids.update(scheduler_output.preempted_req_ids)
+        if executor is not None:
+            for req_id in cleanup_req_ids:
+                executor.cleanup_request(req_id)
+
+        commands = scheduler_output.kv_materialization_commands
+        if commands:
+            executor = self._get_kv_materialization_executor()
+            self._pending_kv_materialization_results.extend(
+                executor.submit_commands(commands, self.requests)
+            )
+        if executor is not None:
+            self._pending_kv_materialization_results.extend(
+                executor.poll(self.requests)
+            )
+
+    def _take_kv_materialization_results(
+        self,
+    ) -> tuple[KVMaterializationResult, ...]:
+        results = tuple(self._pending_kv_materialization_results)
+        self._pending_kv_materialization_results.clear()
+        return results
+
+    @staticmethod
+    def _empty_output_with_kv_materialization_results(
+        results: tuple[KVMaterializationResult, ...]
+    ) -> ModelRunnerOutput:
+        if not results:
+            return EMPTY_MODEL_RUNNER_OUTPUT
+        output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+        output.kv_materialization_results = results
+        return output
 
     # Note: used for model runner override.
     def _init_device_properties(self) -> None:
@@ -4087,6 +4141,7 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
+            self._process_kv_materialization_commands(scheduler_output)
 
             if has_ec_transfer() and not get_ec_transfer().is_consumer:
                 with self.maybe_get_ec_connector_output(
@@ -4110,9 +4165,17 @@ class GPUModelRunner(
                     # is called into to avoid out of sync issues.
                     self._dummy_run(1)
                 if not has_kv_transfer_group():
-                    # Return empty ModelRunnerOutput if no work to do.
-                    return EMPTY_MODEL_RUNNER_OUTPUT
-                return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+                    # Return empty ModelRunnerOutput if no token work is scheduled.
+                    return self._empty_output_with_kv_materialization_results(
+                        self._take_kv_materialization_results()
+                    )
+                output = self.kv_connector_no_forward(
+                    scheduler_output, self.vllm_config
+                )
+                kv_results = self._take_kv_materialization_results()
+                if kv_results and isinstance(output, ModelRunnerOutput):
+                    output.kv_materialization_results = kv_results
+                return output
 
             if self.cache_config.kv_sharing_fast_prefill:
                 assert not self.num_prompt_logprobs, (
@@ -4418,16 +4481,18 @@ class GPUModelRunner(
             # receive sampled token ids from the last PP rank.
             if self.use_async_scheduling and not get_pp_group().is_last_rank:
                 self._pp_receive_prev_sampled_token_ids_to_input_batch()
-            if not kv_connector_output:
+            kv_results = self._take_kv_materialization_results()
+            if not kv_connector_output and not kv_results:
                 return None  # type: ignore[return-value]
 
             # In case of PP with kv transfer, we need to pass through the
             # kv_connector_output
-            if kv_connector_output.is_empty():
+            if kv_connector_output and kv_connector_output.is_empty() and not kv_results:
                 return EMPTY_MODEL_RUNNER_OUTPUT
 
             output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
             output.kv_connector_output = kv_connector_output
+            output.kv_materialization_results = kv_results
             return output
 
         # Unpack ephemeral state.
@@ -4618,6 +4683,7 @@ class GPUModelRunner(
                 num_nans_in_logits=num_nans_in_logits,
                 cudagraph_stats=cudagraph_stats,
                 routed_experts=None,
+                kv_materialization_results=self._take_kv_materialization_results(),
             )
 
         if not self.use_async_scheduling:

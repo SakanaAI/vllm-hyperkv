@@ -21,6 +21,8 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_layout.config import KVMemoryConfig
 from vllm.v1.kv_layout.interfaces import (
+    KVCacheGeometry,
+    KVMaterializationContext,
     KVMaterializationIntent,
     KVMaterializationJob,
     KVMaterializationResult,
@@ -117,6 +119,25 @@ class DummyProducer:
 
     def cancel(self, job_ids: Collection[str]) -> None:
         self.cancelled.extend(job_ids)
+
+
+class DummyWorkerMaterializer:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def supports(self, job: KVMaterializationJob, geometry: KVCacheGeometry) -> bool:
+        del job, geometry
+        return True
+
+    def materialize(self, context: KVMaterializationContext) -> dict[str, object]:
+        del context
+        return {}
+
+    def cancel(self, job_ids: Collection[str]) -> None:
+        del job_ids
+
+    def cleanup_request(self, request_id: str) -> None:
+        del request_id
 
 
 def _blocks(count: int, start_id: int = 0) -> list[KVCacheBlock]:
@@ -282,6 +303,61 @@ def test_overlap_materialization_commits_target_after_success() -> None:
     assert state.events[-1].commit_token_index == 20
     assert state.events[-1].status == "success"
     assert state.pending_worker_update
+
+
+def test_worker_materialization_command_commits_after_worker_result() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "barrier",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    materializer_name = f"worker_{uuid4().hex}"
+    materializer = DummyWorkerMaterializer(materializer_name)
+    KVLayoutRegistry.register_worker_materializer(
+        materializer_name, lambda: materializer
+    )
+
+    intent = KVMaterializationIntent(
+        request_id=request.request_id,
+        base_epoch=0,
+        source_span=LogicalTokenSpan(4, 8),
+        target_token_count=4,
+        producer_name=materializer_name,
+        commit_mode="barrier",
+        reason="unit-test",
+    )
+    job = manager.start_materialization(
+        request, intent, kv_manager  # type: ignore[arg-type]
+    )
+
+    commands = manager.take_pending_worker_commands()
+    assert commands == (job,)
+    assert manager.take_pending_worker_commands() == ()
+    assert request.dynamic_kv_state.active_job_ids == {job.job_id}
+
+    failed = manager.handle_materialization_results(
+        (
+            KVMaterializationResult(
+                job_id=job.job_id,
+                request_id=request.request_id,
+                status="success",
+                producer_metadata={"worker": True},
+            ),
+        ),
+        {request.request_id: request},
+        kv_manager,  # type: ignore[arg-type]
+    )
+
+    assert failed == ()
+    assert [block.block_id for block in kv_manager.rows[0]] == [0, 100, 2, 3]
+    assert request.dynamic_kv_state.layout_epoch == 1
+    assert request.dynamic_kv_state.materialized_segments[-1].producer_metadata == {
+        "worker": True
+    }
 
 
 def test_barrier_materialization_blocks_only_the_active_request() -> None:

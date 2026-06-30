@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.kv_layout.interfaces import KVMaterializationCommand
     from vllm.v1.request import Request
 else:
     ECConnectorMetadata = object
@@ -24,6 +25,7 @@ else:
     MultiModalFeatureSpec = object
     PoolingParams = object
     SamplingParams = object
+    KVMaterializationCommand = object
     Request = object
 
 
@@ -254,6 +256,11 @@ class SchedulerOutput:
     # The worker zeros the corresponding GPU memory before the blocks are used,
     # preventing stale NaN/data from corrupting attention or SSM computation.
     new_block_ids_to_zero: list[int] | None = None
+
+    # Scheduler-to-worker dynamic-KV materialization commands. These commands
+    # reserve target blocks but do not make them visible until the scheduler
+    # validates a matching worker success result.
+    kv_materialization_commands: tuple[KVMaterializationCommand, ...] = ()
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

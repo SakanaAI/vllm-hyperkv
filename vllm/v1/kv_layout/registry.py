@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """
-Registry for dynamic KV policies and materialization producers.
+Registry for dynamic KV policies, legacy producers, and worker materializers.
 
 Owns:
-- Re-entrant registration of policy and producer factories.
+- Re-entrant registration of policy, producer, and worker-materializer factories.
 - Fail-fast lookup for unknown names.
 
 Does not own:
@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
-from vllm.v1.kv_layout.interfaces import KVSegmentProducer
+from vllm.v1.kv_layout.interfaces import KVSegmentProducer, KVWorkerMaterializer
 from vllm.v1.kv_layout.policies import (
     CachePolicy,
     NoopCachePolicy,
@@ -30,11 +30,13 @@ from vllm.v1.kv_layout.policies import (
 
 PolicyFactory = Callable[[Mapping[str, object] | None], CachePolicy]
 ProducerFactory = Callable[[], KVSegmentProducer]
+WorkerMaterializerFactory = Callable[[], KVWorkerMaterializer]
 
 
 class KVLayoutRegistry:
     _policy_factories: dict[str, PolicyFactory] = {}
     _producer_factories: dict[str, ProducerFactory] = {}
+    _worker_materializer_factories: dict[str, WorkerMaterializerFactory] = {}
 
     @classmethod
     def register_policy(cls, name: str, factory: PolicyFactory) -> None:
@@ -82,12 +84,44 @@ class KVLayoutRegistry:
         return factory()
 
     @classmethod
+    def register_worker_materializer(
+        cls, name: str, factory: WorkerMaterializerFactory
+    ) -> None:
+        _validate_name(name, "worker materializer")
+        existing = cls._worker_materializer_factories.get(name)
+        if existing is factory:
+            return
+        if existing is not None:
+            raise ValueError(f"KV worker materializer {name!r} is registered")
+        cls._worker_materializer_factories[name] = factory
+
+    @classmethod
+    def has_worker_materializer(cls, name: str) -> bool:
+        return name in cls._worker_materializer_factories
+
+    @classmethod
+    def get_worker_materializer(cls, name: str) -> KVWorkerMaterializer:
+        try:
+            factory = cls._worker_materializer_factories[name]
+        except KeyError as exc:
+            known = ", ".join(sorted(cls._worker_materializer_factories)) or "<none>"
+            raise ValueError(
+                f"Unknown KV worker materializer {name!r}. "
+                f"Registered worker materializers: {known}"
+            ) from exc
+        return factory()
+
+    @classmethod
     def registered_policies(cls) -> tuple[str, ...]:
         return tuple(sorted(cls._policy_factories))
 
     @classmethod
     def registered_producers(cls) -> tuple[str, ...]:
         return tuple(sorted(cls._producer_factories))
+
+    @classmethod
+    def registered_worker_materializers(cls) -> tuple[str, ...]:
+        return tuple(sorted(cls._worker_materializer_factories))
 
 
 def register_builtin_kv_layout_components() -> None:

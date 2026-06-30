@@ -1,20 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """
-Typed contracts shared by dynamic KV layout policies, core managers, and tests.
+Typed contracts shared by dynamic KV layout policies, managers, workers, and tests.
 
 Owns:
 - Data-only request/layout/materialization contracts.
+- Worker materializer and target-writer protocol boundaries.
 - Small validation helpers for logical spans and block-granular plans.
 
 Does not own:
 - Concrete policy decisions.
-- KV block allocation or worker-side tensor mutation.
+- KV block allocation or worker-side tensor mutation implementations.
 
 Key contracts:
 - Logical spans use full transcript token positions.
 - Physical spans contain vLLM KV-cache block IDs that core already owns.
-- Plugins return these contracts; they do not mutate cache-manager internals.
+- Plugins return typed plans/jobs/results and write only through target writers;
+  they do not mutate cache-manager internals.
 """
 
 from __future__ import annotations
@@ -22,7 +24,10 @@ from __future__ import annotations
 import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
+
+if TYPE_CHECKING:
+    import torch
 
 KVSegmentKind = Literal["raw", "materialized", "external"]
 KVModelPositionMode = Literal["logical_original", "explicit"]
@@ -106,6 +111,7 @@ class KVPolicyContext:
     layout_epoch: int
     retained_logical_blocks: tuple[int, ...]
     visible_token_count: int
+    token_ids: tuple[int, ...] = ()
 
     @property
     def computed_generated_tokens(self) -> int:
@@ -176,6 +182,30 @@ class KVMaterializationJob:
     trigger_time_s: float = field(default_factory=time.monotonic)
 
 
+KVMaterializationCommand: TypeAlias = KVMaterializationJob
+
+
+@dataclass(frozen=True, slots=True)
+class KVRuntimeMemorySnapshot:
+    """Best-effort runtime memory snapshot carried with materialization results."""
+
+    device: str
+    cuda_memory_allocated_bytes: int | None = None
+    cuda_memory_reserved_bytes: int | None = None
+    reusable_kv_blocks: int | None = None
+    reserved_target_blocks: int | None = None
+    timestamp_s: float = field(default_factory=time.monotonic)
+
+
+@dataclass(frozen=True, slots=True)
+class KVMaterializationPerformanceStats:
+    queue_wait_ms: float | None = None
+    materialize_ms: float | None = None
+    write_ms: float | None = None
+    total_worker_ms: float | None = None
+    tokens_per_second: float | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class KVMaterializationResult:
     job_id: str
@@ -183,11 +213,131 @@ class KVMaterializationResult:
     status: KVMaterializationStatus
     error: str | None = None
     producer_metadata: Mapping[str, object] = field(default_factory=dict)
+    performance_stats: KVMaterializationPerformanceStats | None = None
+    memory_before: KVRuntimeMemorySnapshot | None = None
+    memory_after: KVRuntimeMemorySnapshot | None = None
     completed_time_s: float = field(default_factory=time.monotonic)
 
     def __post_init__(self) -> None:
         if self.status == "failed" and not self.error:
             raise ValueError("failed materialization results require an error")
+
+
+@dataclass(frozen=True, slots=True)
+class KVCacheGeometry:
+    kv_cache_group_count: int
+    layer_count: int
+    block_size: int
+    num_kv_heads: int
+    head_size: int
+    dtype: str
+    device: str
+    cache_layout: Literal["kv_first", "block_first"]
+
+    def __post_init__(self) -> None:
+        if self.kv_cache_group_count <= 0:
+            raise ValueError("kv_cache_group_count must be positive")
+        if self.layer_count <= 0:
+            raise ValueError("layer_count must be positive")
+        if self.block_size <= 0:
+            raise ValueError("block_size must be positive")
+        if self.num_kv_heads <= 0:
+            raise ValueError("num_kv_heads must be positive")
+        if self.head_size <= 0:
+            raise ValueError("head_size must be positive")
+
+
+class KVTargetBlockWriter(Protocol):
+    """Constrained worker-side writer for scheduler-reserved target blocks."""
+
+    @property
+    def geometry(self) -> KVCacheGeometry:
+        ...
+
+    @property
+    def target_spans(self) -> tuple[PhysicalKVSpan, ...]:
+        ...
+
+    @property
+    def target_token_count(self) -> int:
+        ...
+
+    @property
+    def write_time_ms(self) -> float:
+        ...
+
+    def write_kv(
+        self,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        *,
+        layer_indices: Sequence[int] | None = None,
+    ) -> None:
+        ...
+
+    def write_layer_tensors(
+        self,
+        keys: Sequence[torch.Tensor],
+        values: Sequence[torch.Tensor],
+        *,
+        layer_indices: Sequence[int] | None = None,
+    ) -> None:
+        ...
+
+    def cancel(self) -> None:
+        ...
+
+
+@dataclass(slots=True)
+class KVMaterializationContext:
+    job: KVMaterializationJob
+    source_token_ids: tuple[int, ...]
+    target_writer: KVTargetBlockWriter
+    cache_geometry: KVCacheGeometry
+    model_name: str | None
+    device: str
+    dtype: str
+    materializer_args: Mapping[str, object]
+    memory_before: KVRuntimeMemorySnapshot | None = None
+
+    @property
+    def job_id(self) -> str:
+        return self.job.job_id
+
+    @property
+    def request_id(self) -> str:
+        return self.job.request_id
+
+    @property
+    def source_span(self) -> LogicalTokenSpan:
+        return self.job.source_span
+
+    @property
+    def target_token_count(self) -> int:
+        return self.job.target_token_count
+
+
+class KVWorkerMaterializer(Protocol):
+    name: str
+
+    def supports(
+        self,
+        job: KVMaterializationJob,
+        geometry: KVCacheGeometry,
+    ) -> bool:
+        ...
+
+    def materialize(
+        self,
+        context: KVMaterializationContext,
+    ) -> Mapping[str, object] | None:
+        ...
+
+    def cancel(self, job_ids: Collection[str]) -> None:
+        ...
+
+    def cleanup_request(self, request_id: str) -> None:
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +383,8 @@ class KVMaterializationEvent:
 
 
 class KVSegmentProducer(Protocol):
+    """Legacy scheduler-side producer kept for phase-1 compatibility tests."""
+
     name: str
 
     def supports(

@@ -916,6 +916,9 @@ class Scheduler(SchedulerInterface):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             new_block_ids_to_zero=new_block_ids_to_zero,
+            kv_materialization_commands=(
+                self.dynamic_kv_layout_manager.take_pending_worker_commands()
+            ),
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1343,6 +1346,17 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        failed_materialization_req_ids = (
+            self.dynamic_kv_layout_manager.handle_materialization_results(
+                model_runner_output.kv_materialization_results,
+                self.requests,
+                self.kv_cache_manager,
+            )
+        )
+        if failed_materialization_req_ids:
+            self.finish_requests(
+                failed_materialization_req_ids, RequestStatus.FINISHED_ERROR
+            )
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():

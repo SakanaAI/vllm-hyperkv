@@ -37,6 +37,8 @@ class KVMaterializationJobState:
     source_logical_blocks: tuple[int, ...]
     source_blocks_by_group: tuple[tuple[KVCacheBlock, ...], ...]
     target_blocks_by_group: tuple[tuple[KVCacheBlock, ...], ...]
+    use_worker_materializer: bool = False
+    worker_dispatched: bool = False
     lifecycle_state: KVJobLifecycleState = "raw_leased_compressing"
     source_lease_released: bool = False
     target_released: bool = False
@@ -71,7 +73,9 @@ class DynamicKVRequestState:
     def enabled(self) -> bool:
         return self.config.enabled
 
-    def make_context(self, computed_token_count: int) -> KVPolicyContext:
+    def make_context(
+        self, computed_token_count: int, token_ids: tuple[int, ...] = ()
+    ) -> KVPolicyContext:
         return KVPolicyContext(
             request_id=self.request_id,
             prompt_token_count=self.prompt_token_count,
@@ -80,6 +84,7 @@ class DynamicKVRequestState:
             layout_epoch=self.layout_epoch,
             retained_logical_blocks=self.retained_logical_blocks,
             visible_token_count=self.visible_token_count,
+            token_ids=token_ids,
         )
 
     def retained_blocks_by_group(

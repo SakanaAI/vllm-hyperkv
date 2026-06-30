@@ -30,5 +30,10 @@ Example (kept uppercase here so simple status parsers do not count the example a
 
 ---
 
-- [~] **Track: Async dynamic KV layout and materialization**
+- [x] **Track: Async dynamic KV layout and materialization**
   *Link: [./tracks/async-dynamic-kv-layout-_20260626/](./tracks/async-dynamic-kv-layout-_20260626/)*
+
+---
+
+- [~] **Track: synchronous HyperKV materialization**
+  *Link: [./tracks/synchronous-hyperkv-mate_20260630/](./tracks/synchronous-hyperkv-mate_20260630/)*

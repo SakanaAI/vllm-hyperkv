@@ -192,6 +192,8 @@ class KVRuntimeMemorySnapshot:
     device: str
     cuda_memory_allocated_bytes: int | None = None
     cuda_memory_reserved_bytes: int | None = None
+    cuda_memory_free_bytes: int | None = None
+    cuda_memory_total_bytes: int | None = None
     reusable_kv_blocks: int | None = None
     reserved_target_blocks: int | None = None
     timestamp_s: float = field(default_factory=time.monotonic)
@@ -251,20 +253,16 @@ class KVTargetBlockWriter(Protocol):
     """Constrained worker-side writer for scheduler-reserved target blocks."""
 
     @property
-    def geometry(self) -> KVCacheGeometry:
-        ...
+    def geometry(self) -> KVCacheGeometry: ...
 
     @property
-    def target_spans(self) -> tuple[PhysicalKVSpan, ...]:
-        ...
+    def target_spans(self) -> tuple[PhysicalKVSpan, ...]: ...
 
     @property
-    def target_token_count(self) -> int:
-        ...
+    def target_token_count(self) -> int: ...
 
     @property
-    def write_time_ms(self) -> float:
-        ...
+    def write_time_ms(self) -> float: ...
 
     def write_kv(
         self,
@@ -272,8 +270,7 @@ class KVTargetBlockWriter(Protocol):
         values: torch.Tensor,
         *,
         layer_indices: Sequence[int] | None = None,
-    ) -> None:
-        ...
+    ) -> None: ...
 
     def write_layer_tensors(
         self,
@@ -281,11 +278,9 @@ class KVTargetBlockWriter(Protocol):
         values: Sequence[torch.Tensor],
         *,
         layer_indices: Sequence[int] | None = None,
-    ) -> None:
-        ...
+    ) -> None: ...
 
-    def cancel(self) -> None:
-        ...
+    def cancel(self) -> None: ...
 
 
 @dataclass(slots=True)
@@ -324,20 +319,16 @@ class KVWorkerMaterializer(Protocol):
         self,
         job: KVMaterializationJob,
         geometry: KVCacheGeometry,
-    ) -> bool:
-        ...
+    ) -> bool: ...
 
     def materialize(
         self,
         context: KVMaterializationContext,
-    ) -> Mapping[str, object] | None:
-        ...
+    ) -> Mapping[str, object] | None: ...
 
-    def cancel(self, job_ids: Collection[str]) -> None:
-        ...
+    def cancel(self, job_ids: Collection[str]) -> None: ...
 
-    def cleanup_request(self, request_id: str) -> None:
-        ...
+    def cleanup_request(self, request_id: str) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,20 +381,16 @@ class KVSegmentProducer(Protocol):
     def supports(
         self,
         job: KVMaterializationJob,
-    ) -> bool:
-        ...
+    ) -> bool: ...
 
     def submit(
         self,
         jobs: Sequence[KVMaterializationJob],
-    ) -> Sequence[str]:
-        ...
+    ) -> Sequence[str]: ...
 
-    def poll(self) -> Sequence[KVMaterializationResult]:
-        ...
+    def poll(self) -> Sequence[KVMaterializationResult]: ...
 
-    def cancel(self, job_ids: Collection[str]) -> None:
-        ...
+    def cancel(self, job_ids: Collection[str]) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)

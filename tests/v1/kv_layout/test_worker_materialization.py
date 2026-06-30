@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Collection, Mapping
+from dataclasses import replace
 from uuid import uuid4
 
 import torch
@@ -23,6 +24,7 @@ from vllm.v1.kv_layout.interfaces import (
     KVCacheGeometry,
     KVMaterializationContext,
     KVMaterializationJob,
+    KVMaterializationResult,
     LogicalTokenSpan,
     PhysicalKVSpan,
 )
@@ -95,6 +97,19 @@ def _job(materializer_name: str, request_id: str = "req") -> KVMaterializationJo
     )
 
 
+def _poll_until_result(
+    executor: KVWorkerMaterializationExecutor,
+    requests: Mapping[str, CachedRequestState],
+) -> KVMaterializationResult:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        results = executor.poll(requests)
+        if results:
+            return results[0]
+        time.sleep(0.01)
+    raise AssertionError("timed out waiting for KV materialization result")
+
+
 def test_executor_materializes_with_source_tokens_and_writer() -> None:
     name = f"writer_{uuid4().hex}"
     materializer = _WritingMaterializer(name)
@@ -110,14 +125,7 @@ def test_executor_materializes_with_source_tokens_and_writer() -> None:
     immediate = executor.submit_commands((_job(name),), {"req": _request_state()})
     assert immediate == ()
 
-    result = None
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        results = executor.poll({"req": _request_state()})
-        if results:
-            result = results[0]
-            break
-        time.sleep(0.01)
+    result = _poll_until_result(executor, {"req": _request_state()})
 
     assert result is not None
     assert result.status == "success"
@@ -129,6 +137,60 @@ def test_executor_materializes_with_source_tokens_and_writer() -> None:
     torch.testing.assert_close(cache[0, 1, :2], torch.full((2, 2, 3), 3.0))
     torch.testing.assert_close(cache[1, 1, :2], torch.full((2, 2, 3), 7.0))
     assert torch.count_nonzero(cache[:, 1, 2:]) == 0
+
+
+def test_executor_source_token_setup_failure_returns_typed_result() -> None:
+    name = f"writer_{uuid4().hex}"
+    materializer = _WritingMaterializer(name)
+    KVLayoutRegistry.register_worker_materializer(name, lambda: materializer)
+    cache = torch.zeros((2, 2, 4, 2, 3), dtype=torch.float32)
+    executor = KVWorkerMaterializationExecutor(
+        kv_caches=[cache],
+        block_size=4,
+        device=torch.device("cpu"),
+        model_name=None,
+    )
+    request = _request_state()
+    request.output_token_ids = [-1, 31, 32, 33]
+
+    immediate = executor.submit_commands((_job(name),), {"req": request})
+    result = _poll_until_result(executor, {"req": request})
+
+    assert immediate == ()
+    assert result.status == "failed"
+    assert "source token IDs are unavailable" in (result.error or "")
+    assert len(materializer.contexts) == 0
+    assert torch.count_nonzero(cache) == 0
+
+
+def test_executor_writer_setup_failure_returns_typed_result() -> None:
+    name = f"writer_{uuid4().hex}"
+    materializer = _WritingMaterializer(name)
+    KVLayoutRegistry.register_worker_materializer(name, lambda: materializer)
+    cache = torch.zeros((2, 2, 4, 2, 3), dtype=torch.float32)
+    executor = KVWorkerMaterializationExecutor(
+        kv_caches=[cache],
+        block_size=4,
+        device=torch.device("cpu"),
+        model_name=None,
+    )
+    job = replace(
+        _job(name),
+        target_spans=(
+            PhysicalKVSpan(0, (1,), token_count=2),
+            PhysicalKVSpan(1, (1,), token_count=2),
+        ),
+    )
+
+    immediate = executor.submit_commands((job,), {"req": _request_state()})
+    result = _poll_until_result(executor, {"req": _request_state()})
+
+    assert immediate == ()
+    assert result.status == "failed"
+    assert "worker materialization setup failed" in (result.error or "")
+    assert "exactly one KV cache group" in (result.error or "")
+    assert len(materializer.contexts) == 0
+    assert torch.count_nonzero(cache) == 0
 
 
 def test_executor_missing_request_fails_before_start() -> None:

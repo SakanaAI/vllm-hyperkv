@@ -43,7 +43,7 @@ from vllm.v1.worker.kv_block_writer import KVCacheBlockWriter
 @dataclass(slots=True)
 class _ActiveJob:
     job: KVMaterializationJob
-    writer: KVCacheBlockWriter
+    writer: KVCacheBlockWriter | None
     future: Future[KVMaterializationResult]
 
 
@@ -123,15 +123,14 @@ class KVWorkerMaterializationExecutor:
 
         active = self._active
         if active is not None and active.job.request_id == request_id:
-            active.writer.cancel()
+            if active.writer is not None:
+                active.writer.cancel()
             active.future.cancel()
 
         for materializer in self._materializers.values():
             materializer.cleanup_request(request_id)
 
-    def _start_next_if_idle(
-        self, requests: Mapping[str, CachedRequestState]
-    ) -> None:
+    def _start_next_if_idle(self, requests: Mapping[str, CachedRequestState]) -> None:
         if self._active is not None:
             return
         while self._queue:
@@ -139,43 +138,49 @@ class KVWorkerMaterializationExecutor:
             request = requests.get(job.request_id)
             if request is None:
                 continue
-            writer = KVCacheBlockWriter(
-                kv_caches=self._kv_caches,
-                target_spans=job.target_spans,
-                block_size=self._block_size,
-            )
-            materializer = self._get_materializer(job.producer_name)
-            if not materializer.supports(job, writer.geometry):
-                future: Future[KVMaterializationResult] = Future()
-                future.set_result(
-                    KVMaterializationResult(
-                        job_id=job.job_id,
-                        request_id=job.request_id,
-                        status="failed",
-                        error=(
-                            f"KV worker materializer {materializer.name!r} does "
-                            f"not support job {job.job_id}"
+            writer: KVCacheBlockWriter | None = None
+            try:
+                writer = KVCacheBlockWriter(
+                    kv_caches=self._kv_caches,
+                    target_spans=job.target_spans,
+                    block_size=self._block_size,
+                )
+                materializer = self._get_materializer(job.producer_name)
+                if not materializer.supports(job, writer.geometry):
+                    self._active = _ActiveJob(
+                        job=job,
+                        writer=writer,
+                        future=_failed_future(
+                            job,
+                            (
+                                f"KV worker materializer {materializer.name!r} does "
+                                f"not support job {job.job_id}"
+                            ),
                         ),
                     )
+                    return
+                source_token_ids = _slice_source_token_ids(request, job)
+                memory_before = _snapshot_memory(self._device)
+                context = KVMaterializationContext(
+                    job=job,
+                    source_token_ids=source_token_ids,
+                    target_writer=writer,
+                    cache_geometry=writer.geometry,
+                    model_name=self._model_name,
+                    device=str(self._device),
+                    dtype=writer.geometry.dtype,
+                    materializer_args=job.producer_args,
+                    memory_before=memory_before,
                 )
-                self._active = _ActiveJob(job=job, writer=writer, future=future)
-                return
-            source_token_ids = _slice_source_token_ids(request, job)
-            memory_before = _snapshot_memory(self._device)
-            context = KVMaterializationContext(
-                job=job,
-                source_token_ids=source_token_ids,
-                target_writer=writer,
-                cache_geometry=writer.geometry,
-                model_name=self._model_name,
-                device=str(self._device),
-                dtype=writer.geometry.dtype,
-                materializer_args=job.producer_args,
-                memory_before=memory_before,
-            )
-            future = self._executor.submit(
-                self._materialize_one, materializer, context, writer, memory_before
-            )
+                future = self._executor.submit(
+                    self._materialize_one, materializer, context, writer, memory_before
+                )
+            except Exception as exc:
+                if writer is not None:
+                    writer.cancel()
+                future = _failed_future(
+                    job, f"worker materialization setup failed: {exc}"
+                )
             self._active = _ActiveJob(job=job, writer=writer, future=future)
             return
 
@@ -237,6 +242,21 @@ class KVWorkerMaterializationExecutor:
             )
 
 
+def _failed_future(
+    job: KVMaterializationJob, error: str
+) -> Future[KVMaterializationResult]:
+    future: Future[KVMaterializationResult] = Future()
+    future.set_result(
+        KVMaterializationResult(
+            job_id=job.job_id,
+            request_id=job.request_id,
+            status="failed",
+            error=error,
+        )
+    )
+    return future
+
+
 def _slice_source_token_ids(
     request: CachedRequestState, job: KVMaterializationJob
 ) -> tuple[int, ...]:
@@ -259,9 +279,12 @@ def _slice_source_token_ids(
 
 def _snapshot_memory(device: torch.device) -> KVRuntimeMemorySnapshot:
     if device.type == "cuda" and torch.cuda.is_available():
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
         return KVRuntimeMemorySnapshot(
             device=str(device),
             cuda_memory_allocated_bytes=int(torch.cuda.memory_allocated(device)),
             cuda_memory_reserved_bytes=int(torch.cuda.memory_reserved(device)),
+            cuda_memory_free_bytes=int(free_bytes),
+            cuda_memory_total_bytes=int(total_bytes),
         )
     return KVRuntimeMemorySnapshot(device=str(device))

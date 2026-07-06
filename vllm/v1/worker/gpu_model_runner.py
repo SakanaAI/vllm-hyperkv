@@ -1111,6 +1111,7 @@ class GPUModelRunner(
                 block_size=self.cache_config.block_size,
                 device=self.device,
                 model_name=str(model_name) if model_name is not None else None,
+                target_model=self.model,
             )
         return self.kv_materialization_executor
 

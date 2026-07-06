@@ -120,6 +120,7 @@ def test_executor_materializes_with_source_tokens_and_writer() -> None:
         block_size=4,
         device=torch.device("cpu"),
         model_name="unit-test-model",
+        target_model=None,
     )
 
     immediate = executor.submit_commands((_job(name),), {"req": _request_state()})
@@ -149,6 +150,7 @@ def test_executor_source_token_setup_failure_returns_typed_result() -> None:
         block_size=4,
         device=torch.device("cpu"),
         model_name=None,
+        target_model=None,
     )
     request = _request_state()
     request.output_token_ids = [-1, 31, 32, 33]
@@ -173,6 +175,7 @@ def test_executor_writer_setup_failure_returns_typed_result() -> None:
         block_size=4,
         device=torch.device("cpu"),
         model_name=None,
+        target_model=None,
     )
     job = replace(
         _job(name),
@@ -203,6 +206,7 @@ def test_executor_missing_request_fails_before_start() -> None:
         block_size=4,
         device=torch.device("cpu"),
         model_name=None,
+        target_model=None,
     )
 
     results = executor.submit_commands((_job(name, request_id="missing"),), {})

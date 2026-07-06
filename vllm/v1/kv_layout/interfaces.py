@@ -294,6 +294,7 @@ class KVMaterializationContext:
     dtype: str
     materializer_args: Mapping[str, object]
     memory_before: KVRuntimeMemorySnapshot | None = None
+    target_model: object | None = None
 
     @property
     def job_id(self) -> str:

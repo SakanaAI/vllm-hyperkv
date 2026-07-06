@@ -55,11 +55,13 @@ class KVWorkerMaterializationExecutor:
         block_size: int,
         device: torch.device,
         model_name: str | None,
+        target_model: object | None,
     ) -> None:
         self._kv_caches = tuple(kv_caches)
         self._block_size = int(block_size)
         self._device = device
         self._model_name = model_name
+        self._target_model = target_model
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="vllm-kv-materializer"
         )
@@ -171,6 +173,7 @@ class KVWorkerMaterializationExecutor:
                     dtype=writer.geometry.dtype,
                     materializer_args=job.producer_args,
                     memory_before=memory_before,
+                    target_model=self._target_model,
                 )
                 future = self._executor.submit(
                     self._materialize_one, materializer, context, writer, memory_before

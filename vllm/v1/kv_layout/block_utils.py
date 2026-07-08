@@ -64,6 +64,17 @@ def _replace_visible_block_rows(
     source_rows: tuple[Sequence[KVCacheBlock], ...],
     target_rows: tuple[Sequence[KVCacheBlock], ...],
 ) -> tuple[list[KVCacheBlock], ...]:
+    replaced, _start = _replace_visible_block_rows_with_start(
+        visible_rows, source_rows, target_rows
+    )
+    return replaced
+
+
+def _replace_visible_block_rows_with_start(
+    visible_rows: tuple[Sequence[KVCacheBlock], ...],
+    source_rows: tuple[Sequence[KVCacheBlock], ...],
+    target_rows: tuple[Sequence[KVCacheBlock], ...],
+) -> tuple[tuple[list[KVCacheBlock], ...], int]:
     if not (len(visible_rows) == len(source_rows) == len(target_rows)):
         raise ValueError("KV materialization row group count mismatch")
     replaced: list[list[KVCacheBlock]] = []
@@ -82,7 +93,9 @@ def _replace_visible_block_rows(
             raise ValueError("Materialization source rows are not aligned by group")
         end = start + len(source)
         replaced.append([*visible[:start], *target, *visible[end:]])
-    return tuple(replaced)
+    if expected_start is None:
+        raise ValueError("Materialization source rows must be non-empty")
+    return tuple(replaced), expected_start
 
 
 def _find_block_subsequence(

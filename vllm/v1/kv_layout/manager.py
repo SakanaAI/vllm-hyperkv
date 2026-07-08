@@ -21,6 +21,7 @@ from vllm.v1.kv_layout.block_utils import (
     _physical_spans,
     _raw_visible_token_count,
     _replace_visible_block_rows,
+    _replace_visible_block_rows_with_start,
     _segments_from_state,
 )
 from vllm.v1.kv_layout.config import KVMemoryConfig
@@ -35,7 +36,9 @@ from vllm.v1.kv_layout.interfaces import (
     KVPolicyDecision,
     KVRetentionPlan,
     KVSegmentProducer,
+    KVTailRefreshPlan,
     KVVisibleSegment,
+    LogicalTokenSpan,
 )
 from vllm.v1.kv_layout.layout import VirtualBlockTable
 from vllm.v1.kv_layout.registry import KVLayoutRegistry
@@ -297,6 +300,13 @@ class DynamicKVLayoutManager:
         self._reserved_target_blocks = reserved_after
         source_lease_acquired = False
         try:
+            tail_refresh_plan = self._make_tail_refresh_plan(
+                request=request,
+                intent=intent,
+                state=state,
+                source_blocks=source_blocks,
+                target_blocks=target_blocks,
+            )
             kv_cache_manager.lease_dynamic_blocks(source_blocks)
             source_lease_acquired = True
             self._next_job_index += 1
@@ -316,6 +326,7 @@ class DynamicKVLayoutManager:
                 producer_args=dict(intent.producer_args),
                 commit_mode=intent.commit_mode,
                 trigger_token_index=request.num_computed_tokens,
+                tail_refresh_plan=tail_refresh_plan,
             )
             if producer is not None:
                 if not producer.supports(job):
@@ -353,6 +364,63 @@ class DynamicKVLayoutManager:
             state.stats.target_block_count += job_state.target_block_count
         return job
 
+    def _make_tail_refresh_plan(
+        self,
+        *,
+        request: Request,
+        intent: KVMaterializationIntent,
+        state: DynamicKVRequestState,
+        source_blocks: tuple[tuple[KVCacheBlock, ...], ...],
+        target_blocks: tuple[tuple[KVCacheBlock, ...], ...],
+    ) -> KVTailRefreshPlan | None:
+        if intent.tail_refresh_mode == "none":
+            return None
+        if intent.tail_refresh_mode != "required":
+            raise ValueError(
+                f"Unsupported KV tail refresh mode: {intent.tail_refresh_mode!r}"
+            )
+        if intent.commit_mode != "barrier":
+            raise ValueError("required KV tail refresh needs barrier materialization")
+
+        tail_logical_span = LogicalTokenSpan(
+            intent.source_span.end, request.num_computed_tokens
+        )
+        proposed_rows, source_row_start = _replace_visible_block_rows_with_start(
+            state.visible_blocks_by_group,
+            source_blocks,
+            target_blocks,
+        )
+        if (
+            tail_logical_span.length > 0
+            and intent.target_token_count % state.block_size
+        ):
+            raise ValueError(
+                "required KV tail refresh needs block-aligned target_token_count "
+                "when retained tail tokens remain; got "
+                f"target_token_count={intent.target_token_count}, "
+                f"block_size={state.block_size}"
+            )
+        compact_tail_start = source_row_start * state.block_size + int(
+            intent.target_token_count
+        )
+        compact_tail_end = compact_tail_start + tail_logical_span.length
+        max_visible_slots = max((len(row) for row in proposed_rows), default=0) * int(
+            state.block_size
+        )
+        if compact_tail_end > max_visible_slots:
+            raise ValueError(
+                "required KV tail refresh span exceeds proposed visible block row: "
+                f"kv_slot_span=({compact_tail_start}, {compact_tail_end}), "
+                f"max_visible_slots={max_visible_slots}"
+            )
+        return KVTailRefreshPlan(
+            logical_span=tail_logical_span,
+            kv_slot_span=LogicalTokenSpan(compact_tail_start, compact_tail_end),
+            block_ids_by_group=tuple(
+                tuple(block.block_id for block in group) for group in proposed_rows
+            ),
+        )
+
     def take_pending_worker_commands(self) -> tuple[KVMaterializationJob, ...]:
         commands: list[KVMaterializationJob] = []
         for job_state in tuple(self._jobs.values()):
@@ -361,6 +429,11 @@ class DynamicKVLayoutManager:
             job_state.worker_dispatched = True
             commands.append(job_state.job)
         return tuple(commands)
+
+    def has_worker_materialization_jobs(self) -> bool:
+        """Return true while worker-owned materialization can touch the model/GPU."""
+
+        return any(job.use_worker_materializer for job in self._jobs.values())
 
     def handle_materialization_results(
         self,

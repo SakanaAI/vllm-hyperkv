@@ -365,6 +365,11 @@ class Scheduler(SchedulerInterface):
 
         self._poll_dynamic_kv_materialization_results()
         self.kv_cache_manager.new_step_starts()
+        if self.dynamic_kv_layout_manager.has_worker_materialization_jobs():
+            # Worker materializers can run GPU work and tail-refresh replay against
+            # the loaded target model. Serialize them against normal forwards until
+            # vLLM has a model-runner-owned async refresh queue.
+            token_budget = 0
 
         # First, schedule the RUNNING requests.
         req_index = 0

@@ -136,7 +136,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     reorder_batch_to_split_decodes_and_prefills,
 )
-from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -151,7 +151,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.kv_layout.interfaces import KVMaterializationResult
+from vllm.v1.kv_layout.interfaces import KVMaterializationJob, KVMaterializationResult
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -203,6 +203,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.kv_materialization import KVWorkerMaterializationExecutor
+from vllm.v1.worker.kv_tail_refresh import validate_tail_refresh_slot_mapping
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
@@ -223,7 +224,7 @@ from .utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.output import GrammarOutput
     from vllm.v1.spec_decode.ngram_proposer import NgramProposer
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
@@ -1112,6 +1113,7 @@ class GPUModelRunner(
                 device=self.device,
                 model_name=str(model_name) if model_name is not None else None,
                 target_model=self.model,
+                tail_refresh_runner=self,
             )
         return self.kv_materialization_executor
 
@@ -1155,6 +1157,252 @@ class GPUModelRunner(
         output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.kv_materialization_results = results
         return output
+
+    def refresh_tail_kv(
+        self,
+        job: KVMaterializationJob,
+        request: CachedRequestState,
+    ) -> dict[str, object]:
+        """Replay retained raw tail tokens under a materialized KV prefix.
+
+        The scheduler has not committed the proposed block row yet. This method
+        temporarily installs that row, sets the request cursors to the raw-tail
+        start, and uses the normal vLLM forward/cache-write path to overwrite
+        exactly the authorized retained tail slots.
+        """
+
+        plan = job.tail_refresh_plan
+        if plan is None:
+            return {}
+        if plan.token_count == 0:
+            return {"kv_tail_refresh_slot_mapping_validated": True}
+        if plan.token_count > self.max_num_tokens:
+            raise ValueError(
+                "KV tail refresh token count exceeds max_num_batched_tokens: "
+                f"tail_tokens={plan.token_count}, max_num_tokens={self.max_num_tokens}"
+            )
+        if plan.kv_slot_span.start % self.cache_config.block_size != 0:
+            raise ValueError(
+                "KV tail refresh requires block-aligned compact tail start for "
+                "the in-place implementation; got "
+                f"kv_slot_start={plan.kv_slot_span.start}, "
+                f"block_size={self.cache_config.block_size}"
+            )
+        req_idx = self.input_batch.req_id_to_index.get(job.request_id)
+        if req_idx is None:
+            raise ValueError(
+                "KV tail refresh request "
+                f"{job.request_id!r} is not resident in InputBatch"
+            )
+        if request.num_tokens < plan.logical_span.end:
+            raise ValueError(
+                "KV tail refresh logical span exceeds worker transcript length: "
+                f"span={plan.logical_span}, num_tokens={request.num_tokens}"
+            )
+        if len(plan.block_ids_by_group) != len(self.kv_cache_config.kv_cache_groups):
+            raise ValueError(
+                "KV tail refresh block row group count mismatch: "
+                f"plan={len(plan.block_ids_by_group)}, "
+                f"runner={len(self.kv_cache_config.kv_cache_groups)}"
+            )
+        block_tables = self.input_batch.block_table.block_tables
+        if any(block_table.use_hybrid_blocks for block_table in block_tables):
+            raise ValueError(
+                "KV tail refresh does not support hybrid kernel block rows"
+            )
+        if any(
+            block_table.cp_kv_cache_interleave_size != 1
+            or (block_table.pcp_world_size * block_table.dcp_world_size) != 1
+            for block_table in block_tables
+        ):
+            raise ValueError(
+                "KV tail refresh does not support context-parallel KV rows"
+            )
+
+        saved_num_computed = int(self.input_batch.num_computed_tokens_cpu[req_idx])
+        saved_kv_visible = int(self.input_batch.kv_visible_tokens_cpu[req_idx])
+        saved_prev_sampled = self.input_batch.prev_sampled_token_ids
+        saved_prev_req_id_to_index = self.input_batch.prev_req_id_to_index
+        saved_rows = self._snapshot_input_batch_block_row(req_idx)
+        try:
+            for logical_idx in range(plan.logical_span.start, plan.logical_span.end):
+                token_id = int(request.get_token_id(logical_idx))
+                if token_id < 0:
+                    raise ValueError(
+                        "KV tail refresh token IDs are unavailable for logical "
+                        f"index {logical_idx} in request {job.request_id!r}"
+                    )
+                self.input_batch.token_ids_cpu[req_idx, logical_idx] = token_id
+                self.input_batch.is_token_ids[req_idx, logical_idx] = True
+            self.input_batch.num_computed_tokens_cpu[req_idx] = plan.logical_span.start
+            self.input_batch.kv_visible_tokens_cpu[req_idx] = plan.kv_slot_span.start
+            self.input_batch.prev_sampled_token_ids = None
+            self.input_batch.prev_req_id_to_index = None
+            self.input_batch.block_table.add_row(
+                tuple(list(group) for group in plan.block_ids_by_group), req_idx
+            )
+            self._run_tail_refresh_forward(job)
+        finally:
+            self.input_batch.num_computed_tokens_cpu[req_idx] = saved_num_computed
+            self.input_batch.kv_visible_tokens_cpu[req_idx] = saved_kv_visible
+            self.input_batch.prev_sampled_token_ids = saved_prev_sampled
+            self.input_batch.prev_req_id_to_index = saved_prev_req_id_to_index
+            self._restore_input_batch_block_row(req_idx, saved_rows)
+        return {"kv_tail_refresh_slot_mapping_validated": True}
+
+    def _run_tail_refresh_forward(self, job: KVMaterializationJob) -> None:
+        plan = job.tail_refresh_plan
+        if plan is None or plan.token_count == 0:
+            return
+        num_reqs = self.input_batch.num_reqs
+        req_idx = self.input_batch.req_id_to_index[job.request_id]
+        num_scheduled_tokens_np = np.zeros(num_reqs, dtype=np.int32)
+        num_scheduled_tokens_np[req_idx] = int(plan.token_count)
+        scheduler_output = SchedulerOutput(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            num_scheduled_tokens={job.request_id: int(plan.token_count)},
+            total_num_scheduled_tokens=int(plan.token_count),
+            scheduled_spec_decode_tokens={},
+            scheduled_encoder_inputs={},
+            num_common_prefix_blocks=[0] * len(self.kv_cache_config.kv_cache_groups),
+            finished_req_ids=set(),
+            free_encoder_mm_hashes=[],
+        )
+        logits_indices, _spec_decode_metadata = self._prepare_inputs(
+            scheduler_output,
+            num_scheduled_tokens_np,
+        )
+        del logits_indices
+        (
+            cudagraph_mode,
+            batch_desc,
+            should_ubatch,
+            num_tokens_across_dp,
+            _cudagraph_stats,
+        ) = self._determine_batch_execution_and_padding(
+            num_tokens=int(plan.token_count),
+            num_reqs=num_reqs,
+            num_scheduled_tokens_np=num_scheduled_tokens_np,
+            max_num_scheduled_tokens=int(plan.token_count),
+            use_cascade_attn=False,
+            allow_microbatching=False,
+            force_eager=True,
+        )
+        if should_ubatch:
+            raise ValueError("KV tail refresh does not support ubatched execution")
+        num_tokens_padded = batch_desc.num_tokens
+        num_reqs_padded = (
+            batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
+        )
+        has_separate_kv_update = not all(
+            all(group.backend.forward_includes_kv_cache_update for group in groups)
+            for group_id, groups in enumerate(self.attn_groups)
+            if not isinstance(
+                self.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec,
+                EncoderOnlyAttentionSpec,
+            )
+        )
+        slot_mappings_by_group, slot_mappings = self._get_slot_mappings(
+            num_tokens_padded=num_tokens_padded
+            if has_separate_kv_update
+            else int(plan.token_count),
+            num_reqs_padded=num_reqs_padded if has_separate_kv_update else num_reqs,
+            num_tokens_unpadded=int(plan.token_count),
+        )
+        if slot_mappings_by_group is None:
+            raise ValueError("KV tail refresh requires slot mappings")
+        self._validate_tail_refresh_slot_mapping(job, slot_mappings_by_group)
+        attn_metadata, _spec_decode_common_attn_metadata = (
+            self._build_attention_metadata(
+                num_tokens=int(plan.token_count),
+                num_tokens_padded=num_tokens_padded,
+                num_reqs=num_reqs,
+                num_reqs_padded=num_reqs_padded,
+                max_query_len=int(plan.token_count),
+                logits_indices=None,
+                use_spec_decode=False,
+                num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
+                cascade_attn_prefix_lens=None,
+                slot_mappings=slot_mappings_by_group,
+            )
+        )
+        (
+            input_ids,
+            inputs_embeds,
+            positions,
+            intermediate_tensors,
+            model_kwargs,
+            _ec_connector_output,
+        ) = self._preprocess(scheduler_output, num_tokens_padded, None)
+        if self.calculate_kv_scales:
+            cudagraph_mode = CUDAGraphMode.NONE
+            self.calculate_kv_scales = False
+        with (
+            set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens_padded,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_mode,
+                batch_descriptor=batch_desc,
+                ubatch_slices=None,
+                slot_mapping=slot_mappings,
+                skip_compiled=False,
+            ),
+            record_function_or_nullcontext("gpu_model_runner: kv_tail_refresh"),
+        ):
+            self._model_forward(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **model_kwargs,
+            )
+
+    def _validate_tail_refresh_slot_mapping(
+        self,
+        job: KVMaterializationJob,
+        slot_mappings_by_group: dict[int, torch.Tensor],
+    ) -> None:
+        plan = job.tail_refresh_plan
+        if plan is None:
+            return
+        validate_tail_refresh_slot_mapping(
+            job,
+            slot_mappings_by_group,
+            block_sizes_by_group=tuple(
+                int(block_table.block_size)
+                for block_table in self.input_batch.block_table.block_tables
+            ),
+        )
+
+    def _snapshot_input_batch_block_row(
+        self,
+        req_idx: int,
+    ) -> tuple[tuple[int, np.ndarray], ...]:
+        rows: list[tuple[int, np.ndarray]] = []
+        for block_table in self.input_batch.block_table.block_tables:
+            count = int(block_table.num_blocks_per_row[req_idx])
+            rows.append((count, block_table.block_table.np[req_idx, :count].copy()))
+        return tuple(rows)
+
+    def _restore_input_batch_block_row(
+        self,
+        req_idx: int,
+        rows: tuple[tuple[int, np.ndarray], ...],
+    ) -> None:
+        for block_table, (count, row) in zip(
+            self.input_batch.block_table.block_tables,
+            rows,
+            strict=True,
+        ):
+            old_count = int(block_table.num_blocks_per_row[req_idx])
+            if old_count > 0:
+                block_table.block_table.np[req_idx, :old_count] = 0
+            if count > 0:
+                block_table.block_table.np[req_idx, :count] = row
+            block_table.num_blocks_per_row[req_idx] = count
 
     # Note: used for model runner override.
     def _init_device_properties(self) -> None:
@@ -1213,7 +1461,15 @@ class GPUModelRunner(
         # or running requests that are not scheduled in this step. We remove
         # them from the persistent batch but keep their cached states since
         # they will be scheduled again sometime in the future.
-        scheduled_req_ids = scheduler_output.num_scheduled_tokens.keys()
+        scheduled_req_ids = set(scheduler_output.num_scheduled_tokens)
+        scheduled_req_ids.update(
+            command.request_id
+            for command in scheduler_output.kv_materialization_commands
+        )
+        if self.kv_materialization_executor is not None:
+            scheduled_req_ids.update(
+                self.kv_materialization_executor.request_ids_with_pending_work()
+            )
         cached_req_ids = self.input_batch.req_id_to_index.keys()
         resumed_req_ids = scheduler_output.scheduled_cached_reqs.resumed_req_ids
         # NOTE(zhuohan): cached_req_ids and resumed_req_ids are usually disjoint,

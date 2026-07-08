@@ -367,6 +367,78 @@ def test_worker_materialization_command_commits_after_worker_result() -> None:
     }
 
 
+def test_required_tail_refresh_plan_covers_downstream_raw_tokens() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "barrier",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    materializer_name = f"worker_{uuid4().hex}"
+    materializer = DummyWorkerMaterializer(materializer_name)
+    KVLayoutRegistry.register_worker_materializer(
+        materializer_name, lambda: materializer
+    )
+
+    job = manager.start_materialization(
+        request,  # type: ignore[arg-type]
+        KVMaterializationIntent(
+            request_id=request.request_id,
+            base_epoch=0,
+            source_span=LogicalTokenSpan(4, 8),
+            target_token_count=4,
+            producer_name=materializer_name,
+            commit_mode="barrier",
+            reason="unit-test",
+            tail_refresh_mode="required",
+        ),
+        kv_manager,
+    )
+
+    assert job.tail_refresh_plan is not None
+    assert job.tail_refresh_plan.logical_span == LogicalTokenSpan(8, 16)
+    assert job.tail_refresh_plan.kv_slot_span == LogicalTokenSpan(8, 16)
+    assert job.tail_refresh_plan.block_ids_by_group == ((0, 100, 2, 3),)
+
+
+def test_required_tail_refresh_rejects_non_block_aligned_target_with_tail() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "barrier",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    materializer_name = f"worker_{uuid4().hex}"
+    materializer = DummyWorkerMaterializer(materializer_name)
+    KVLayoutRegistry.register_worker_materializer(
+        materializer_name, lambda: materializer
+    )
+
+    with pytest.raises(ValueError, match="block-aligned target_token_count"):
+        manager.start_materialization(
+            request,  # type: ignore[arg-type]
+            KVMaterializationIntent(
+                request_id=request.request_id,
+                base_epoch=0,
+                source_span=LogicalTokenSpan(4, 8),
+                target_token_count=2,
+                producer_name=materializer_name,
+                commit_mode="barrier",
+                reason="unit-test",
+                tail_refresh_mode="required",
+            ),
+            kv_manager,
+        )
+
+    assert request.dynamic_kv_state.active_job_ids == set()
+
+
 def test_non_block_aligned_materialized_tail_does_not_register_raw_source() -> None:
     request = FakeRequest(num_prompt_tokens=0)
     config = KVMemoryConfig.from_object(

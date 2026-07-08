@@ -23,26 +23,32 @@ import time
 from collections import deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.v1.kv_layout.interfaces import (
     KVMaterializationContext,
     KVMaterializationJob,
     KVMaterializationPerformanceStats,
     KVMaterializationResult,
     KVRuntimeMemorySnapshot,
+    KVTailRefreshRunner,
     KVWorkerMaterializer,
 )
 from vllm.v1.kv_layout.registry import KVLayoutRegistry
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 from vllm.v1.worker.kv_block_writer import KVCacheBlockWriter
 
+logger = init_logger(__name__)
+
 
 @dataclass(slots=True)
 class _ActiveJob:
     job: KVMaterializationJob
+    materializer: KVWorkerMaterializer | None
+    context: KVMaterializationContext | None
     writer: KVCacheBlockWriter | None
     future: Future[KVMaterializationResult]
 
@@ -56,12 +62,14 @@ class KVWorkerMaterializationExecutor:
         device: torch.device,
         model_name: str | None,
         target_model: object | None,
+        tail_refresh_runner: KVTailRefreshRunner | None = None,
     ) -> None:
         self._kv_caches = tuple(kv_caches)
         self._block_size = int(block_size)
         self._device = device
         self._model_name = model_name
         self._target_model = target_model
+        self._tail_refresh_runner = tail_refresh_runner
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="vllm-kv-materializer"
         )
@@ -101,19 +109,27 @@ class KVWorkerMaterializationExecutor:
         active = self._active
         if active is not None and active.future.done():
             try:
-                results.append(active.future.result())
+                result = active.future.result()
             except Exception as exc:  # pragma: no cover - defensive future wrapper
-                results.append(
-                    KVMaterializationResult(
-                        job_id=active.job.job_id,
-                        request_id=active.job.request_id,
-                        status="failed",
-                        error=f"worker materialization future failed: {exc}",
-                    )
+                result = KVMaterializationResult(
+                    job_id=active.job.job_id,
+                    request_id=active.job.request_id,
+                    status="failed",
+                    error=f"worker materialization future failed: {exc}",
                 )
+            result = self._finalize_completed_result(active, result, requests)
+            results.append(result)
             self._active = None
             self._start_next_if_idle(requests)
         return tuple(results)
+
+    def request_ids_with_pending_work(self) -> frozenset[str]:
+        """Requests that must stay resident while materialization can run."""
+
+        request_ids = {job.request_id for job in self._queue}
+        if self._active is not None:
+            request_ids.add(self._active.job.request_id)
+        return frozenset(request_ids)
 
     def cleanup_request(self, request_id: str) -> None:
         retained: deque[KVMaterializationJob] = deque()
@@ -141,6 +157,8 @@ class KVWorkerMaterializationExecutor:
             if request is None:
                 continue
             writer: KVCacheBlockWriter | None = None
+            materializer: KVWorkerMaterializer | None = None
+            context: KVMaterializationContext | None = None
             try:
                 writer = KVCacheBlockWriter(
                     kv_caches=self._kv_caches,
@@ -151,6 +169,8 @@ class KVWorkerMaterializationExecutor:
                 if not materializer.supports(job, writer.geometry):
                     self._active = _ActiveJob(
                         job=job,
+                        materializer=materializer,
+                        context=None,
                         writer=writer,
                         future=_failed_future(
                             job,
@@ -175,17 +195,169 @@ class KVWorkerMaterializationExecutor:
                     memory_before=memory_before,
                     target_model=self._target_model,
                 )
-                future = self._executor.submit(
-                    self._materialize_one, materializer, context, writer, memory_before
+                logger.info(
+                    "Starting KV materialization job %s for request %s "
+                    "(source_tokens=%d, target_tokens=%d, tail_refresh_tokens=%d)",
+                    job.job_id,
+                    job.request_id,
+                    job.source_span.length,
+                    job.target_token_count,
+                    0
+                    if job.tail_refresh_plan is None
+                    else job.tail_refresh_plan.token_count,
                 )
+                if job.tail_refresh_plan is None:
+                    future = self._executor.submit(
+                        self._materialize_one,
+                        materializer,
+                        context,
+                        writer,
+                        memory_before,
+                    )
+                else:
+                    # Required tail refresh serializes model/GPU use anyway. Run
+                    # the source materializer on the model-runner thread too so
+                    # plugins cannot touch CUDA/model state from a background
+                    # thread immediately before tail replay.
+                    future = Future()
+                    future.set_result(
+                        self._materialize_one(
+                            materializer, context, writer, memory_before
+                        )
+                    )
             except Exception as exc:
                 if writer is not None:
                     writer.cancel()
                 future = _failed_future(
                     job, f"worker materialization setup failed: {exc}"
                 )
-            self._active = _ActiveJob(job=job, writer=writer, future=future)
+            self._active = _ActiveJob(
+                job=job,
+                materializer=materializer,
+                context=context,
+                writer=writer,
+                future=future,
+            )
             return
+
+    def _finalize_completed_result(
+        self,
+        active: _ActiveJob,
+        result: KVMaterializationResult,
+        requests: Mapping[str, CachedRequestState],
+    ) -> KVMaterializationResult:
+        if result.status == "success":
+            result = self._refresh_tail_if_needed(active, result, requests)
+        return self._record_materialization_result(active, result)
+
+    def _refresh_tail_if_needed(
+        self,
+        active: _ActiveJob,
+        result: KVMaterializationResult,
+        requests: Mapping[str, CachedRequestState],
+    ) -> KVMaterializationResult:
+        plan = active.job.tail_refresh_plan
+        if plan is None:
+            return result
+
+        metadata = dict(result.producer_metadata)
+        if self._tail_refresh_runner is None:
+            return _tail_refresh_failed_result(
+                result,
+                active.job,
+                metadata,
+                "required KV tail refresh has no worker tail_refresh_runner",
+                refresh_ms=0.0,
+                memory_after=_snapshot_memory(self._device),
+            )
+        request = requests.get(active.job.request_id)
+        if request is None:
+            return _tail_refresh_failed_result(
+                result,
+                active.job,
+                metadata,
+                "required KV tail refresh request state is absent on worker",
+                refresh_ms=0.0,
+                memory_after=_snapshot_memory(self._device),
+            )
+
+        logger.info(
+            "Refreshing KV tail for materialization job %s "
+            "(request=%s, tail_tokens=%d)",
+            active.job.job_id,
+            active.job.request_id,
+            plan.token_count,
+        )
+        refresh_start_s = time.monotonic()
+        try:
+            with torch.inference_mode():
+                refresh_metadata = (
+                    self._tail_refresh_runner.refresh_tail_kv(active.job, request)
+                    or {}
+                )
+        except Exception as exc:
+            refresh_ms = max(0.0, (time.monotonic() - refresh_start_s) * 1000.0)
+            logger.exception(
+                "KV tail refresh failed for materialization job %s",
+                active.job.job_id,
+            )
+            return _tail_refresh_failed_result(
+                result,
+                active.job,
+                metadata,
+                f"KV tail refresh failed: {exc}",
+                refresh_ms=refresh_ms,
+                memory_after=_snapshot_memory(self._device),
+            )
+
+        completed_s = time.monotonic()
+        refresh_ms = max(0.0, (completed_s - refresh_start_s) * 1000.0)
+        metadata.update(dict(refresh_metadata))
+        metadata.update(
+            _tail_refresh_metadata(
+                active.job,
+                refresh_ms=refresh_ms,
+                completed_tokens=plan.token_count,
+            )
+        )
+        logger.info(
+            "Finished KV tail refresh for materialization job %s in %.2f ms",
+            active.job.job_id,
+            refresh_ms,
+        )
+        return _tail_refresh_success_result(
+            result,
+            metadata=metadata,
+            refresh_ms=refresh_ms,
+            memory_after=_snapshot_memory(self._device),
+            completed_time_s=completed_s,
+        )
+
+    def _record_materialization_result(
+        self,
+        active: _ActiveJob,
+        result: KVMaterializationResult,
+    ) -> KVMaterializationResult:
+        recorder = getattr(active.materializer, "record_materialization_result", None)
+        if not callable(recorder) or active.context is None:
+            return result
+        try:
+            recorder(active.context, result)
+        except Exception as exc:
+            error = f"worker materialization result recorder failed: {exc}"
+            if result.status == "failed":
+                error = f"{result.error}; {error}"
+            return KVMaterializationResult(
+                job_id=result.job_id,
+                request_id=result.request_id,
+                status="failed",
+                error=error,
+                producer_metadata=result.producer_metadata,
+                performance_stats=result.performance_stats,
+                memory_before=result.memory_before,
+                memory_after=_snapshot_memory(self._device),
+            )
+        return result
 
     def _get_materializer(self, name: str) -> KVWorkerMaterializer:
         materializer = self._materializers.get(name)
@@ -212,6 +384,11 @@ class KVWorkerMaterializationExecutor:
             tps = None
             if total_ms > 0:
                 tps = context.source_span.length / (total_ms / 1000.0)
+            logger.info(
+                "Finished KV materialization job %s in %.2f ms",
+                context.job_id,
+                total_ms,
+            )
             return KVMaterializationResult(
                 job_id=context.job_id,
                 request_id=context.request_id,
@@ -231,6 +408,7 @@ class KVWorkerMaterializationExecutor:
                 completed_time_s=completed_s,
             )
         except Exception as exc:
+            logger.exception("KV materialization job %s failed", context.job_id)
             return KVMaterializationResult(
                 job_id=context.job_id,
                 request_id=context.request_id,
@@ -278,6 +456,106 @@ def _slice_source_token_ids(
             f"{job.source_span}"
         )
     return token_ids
+
+
+def _tail_refresh_metadata(
+    job: KVMaterializationJob,
+    *,
+    refresh_ms: float,
+    completed_tokens: int,
+) -> dict[str, object]:
+    plan = job.tail_refresh_plan
+    if plan is None:
+        return {}
+    requested_tokens = int(plan.token_count)
+    completed_tokens = int(completed_tokens)
+    values: dict[str, object] = {
+        "kv_tail_refresh_enabled": True,
+        "kv_tail_refresh_tokens": completed_tokens,
+        "kv_tail_refresh_requested_tokens": requested_tokens,
+        "kv_tail_refresh_logical_start": int(plan.logical_span.start),
+        "kv_tail_refresh_logical_end": int(plan.logical_span.end),
+        "kv_tail_refresh_kv_slot_start": int(plan.kv_slot_span.start),
+        "kv_tail_refresh_kv_slot_end": int(plan.kv_slot_span.end),
+        "kv_tail_refresh_ms": float(refresh_ms),
+        # RCM eval consumes these producer-prefixed aliases from the JSONL row.
+        "rcm_hyperkv_tail_refresh_enabled": True,
+        "rcm_hyperkv_tail_refresh_tokens": completed_tokens,
+        "rcm_hyperkv_tail_refresh_requested_tokens": requested_tokens,
+        "rcm_hyperkv_tail_refresh_logical_start": int(plan.logical_span.start),
+        "rcm_hyperkv_tail_refresh_logical_end": int(plan.logical_span.end),
+        "rcm_hyperkv_tail_refresh_ms": float(refresh_ms),
+    }
+    return values
+
+
+def _tail_refresh_success_result(
+    result: KVMaterializationResult,
+    *,
+    metadata: dict[str, object],
+    refresh_ms: float,
+    memory_after: KVRuntimeMemorySnapshot,
+    completed_time_s: float,
+) -> KVMaterializationResult:
+    stats = result.performance_stats or KVMaterializationPerformanceStats()
+    total_worker_ms = stats.total_worker_ms
+    if total_worker_ms is not None:
+        total_worker_ms += refresh_ms
+    else:
+        total_worker_ms = refresh_ms
+    tokens_per_second = stats.tokens_per_second
+    if stats.materialize_ms is not None and total_worker_ms > 0:
+        source_tokens_per_second = None
+        if tokens_per_second is not None and stats.materialize_ms > 0:
+            source_tokens = tokens_per_second * (stats.materialize_ms / 1000.0)
+            source_tokens_per_second = source_tokens / (total_worker_ms / 1000.0)
+        tokens_per_second = source_tokens_per_second
+    return replace(
+        result,
+        producer_metadata=metadata,
+        performance_stats=replace(
+            stats,
+            tail_refresh_ms=refresh_ms,
+            total_worker_ms=total_worker_ms,
+            tokens_per_second=tokens_per_second,
+        ),
+        memory_after=memory_after,
+        completed_time_s=completed_time_s,
+    )
+
+
+def _tail_refresh_failed_result(
+    result: KVMaterializationResult,
+    job: KVMaterializationJob,
+    metadata: dict[str, object],
+    error: str,
+    *,
+    refresh_ms: float,
+    memory_after: KVRuntimeMemorySnapshot,
+) -> KVMaterializationResult:
+    metadata.update(
+        _tail_refresh_metadata(job, refresh_ms=refresh_ms, completed_tokens=0)
+    )
+    stats = result.performance_stats or KVMaterializationPerformanceStats()
+    total_worker_ms = stats.total_worker_ms
+    if total_worker_ms is not None:
+        total_worker_ms += refresh_ms
+    else:
+        total_worker_ms = refresh_ms
+    return KVMaterializationResult(
+        job_id=result.job_id,
+        request_id=result.request_id,
+        status="failed",
+        error=error,
+        producer_metadata=metadata,
+        performance_stats=replace(
+            stats,
+            tail_refresh_ms=refresh_ms,
+            total_worker_ms=total_worker_ms,
+        ),
+        memory_before=result.memory_before,
+        memory_after=memory_after,
+    )
 
 
 def _snapshot_memory(device: torch.device) -> KVRuntimeMemorySnapshot:

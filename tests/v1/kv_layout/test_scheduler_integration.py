@@ -199,6 +199,33 @@ def test_bad_retention_plan_fails_request_without_scheduler_crash() -> None:
     assert request.dynamic_kv_state is None
 
 
+def test_worker_materialization_globally_stalls_token_scheduling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scheduler = create_scheduler(max_num_batched_tokens=16, block_size=4)
+    first = _make_dynamic_request("first", prompt_tokens=4, block_size=4)
+    second = _make_dynamic_request("second", prompt_tokens=4, block_size=4)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+
+    output = scheduler.schedule()
+    _advance_with_sampled_tokens(
+        scheduler, output, [first.request_id, second.request_id], token=199
+    )
+    monkeypatch.setattr(
+        scheduler.dynamic_kv_layout_manager,
+        "has_worker_materialization_jobs",
+        lambda: True,
+    )
+
+    output = scheduler.schedule()
+
+    assert output.total_num_scheduled_tokens == 0
+    assert output.num_scheduled_tokens == {}
+    assert first in scheduler.running
+    assert second in scheduler.running
+
+
 def test_dynamic_kv_backpressure_stalls_only_affected_running_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

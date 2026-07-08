@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 KVSegmentKind = Literal["raw", "materialized", "external"]
 KVModelPositionMode = Literal["logical_original", "explicit"]
 KVMaterializationStatus = Literal["pending", "success", "failed", "cancelled"]
+KVTailRefreshMode = Literal["none", "required"]
 KVJobLifecycleState = Literal[
     "raw_active",
     "raw_leased_compressing",
@@ -153,6 +154,7 @@ class KVMaterializationIntent:
     commit_mode: Literal["barrier", "overlap"]
     reason: str
     producer_args: Mapping[str, object] = field(default_factory=dict)
+    tail_refresh_mode: KVTailRefreshMode = "none"
 
     def __post_init__(self) -> None:
         if self.source_span.length <= 0:
@@ -161,9 +163,36 @@ class KVMaterializationIntent:
             raise ValueError("target_token_count must be positive")
         if not self.producer_name:
             raise ValueError("producer_name must be non-empty")
+        if self.tail_refresh_mode == "required" and self.commit_mode != "barrier":
+            raise ValueError(
+                "required tail refresh is supported only with barrier commit"
+            )
 
 
 KVPolicyDecision: TypeAlias = KVRetentionPlan | KVMaterializationIntent
+
+
+@dataclass(frozen=True, slots=True)
+class KVTailRefreshPlan:
+    """Request-local replay span for refreshing retained raw K/V in-place."""
+
+    logical_span: LogicalTokenSpan
+    kv_slot_span: LogicalTokenSpan
+    block_ids_by_group: tuple[tuple[int, ...], ...]
+
+    def __post_init__(self) -> None:
+        if self.logical_span.length != self.kv_slot_span.length:
+            raise ValueError("tail refresh logical and KV slot spans must match")
+        if any(
+            block_id < 0
+            for group_block_ids in self.block_ids_by_group
+            for block_id in group_block_ids
+        ):
+            raise ValueError("tail refresh block IDs must be non-negative")
+
+    @property
+    def token_count(self) -> int:
+        return self.logical_span.length
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +208,7 @@ class KVMaterializationJob:
     producer_args: Mapping[str, object]
     commit_mode: Literal["barrier", "overlap"]
     trigger_token_index: int
+    tail_refresh_plan: KVTailRefreshPlan | None = None
     trigger_time_s: float = field(default_factory=time.monotonic)
 
 
@@ -203,6 +233,7 @@ class KVRuntimeMemorySnapshot:
 class KVMaterializationPerformanceStats:
     queue_wait_ms: float | None = None
     materialize_ms: float | None = None
+    tail_refresh_ms: float | None = None
     write_ms: float | None = None
     total_worker_ms: float | None = None
     tokens_per_second: float | None = None
@@ -330,6 +361,26 @@ class KVWorkerMaterializer(Protocol):
     def cancel(self, job_ids: Collection[str]) -> None: ...
 
     def cleanup_request(self, request_id: str) -> None: ...
+
+
+class KVTailRefreshRunner(Protocol):
+    """Worker/model-runner callback that refreshes raw tail K/V in-place."""
+
+    def refresh_tail_kv(
+        self,
+        job: KVMaterializationJob,
+        request: object,
+    ) -> Mapping[str, object] | None: ...
+
+
+class KVMaterializationResultRecorder(Protocol):
+    """Optional materializer hook invoked after final success/failure result."""
+
+    def record_materialization_result(
+        self,
+        context: KVMaterializationContext,
+        result: KVMaterializationResult,
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)

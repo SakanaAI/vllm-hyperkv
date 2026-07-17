@@ -4444,7 +4444,14 @@ class GPUModelRunner(
 
             num_reqs = self.input_batch.num_reqs
             req_ids = self.input_batch.req_ids
-            tokens = [scheduler_output.num_scheduled_tokens[i] for i in req_ids]
+            # Overlap materialization can leave a request resident in the
+            # input batch while the scheduler withholds new tokens for that
+            # request in this step (for example after an overlap request has
+            # finished while another request's compression job is still being
+            # committed). vLLM input preparation already supports zero-token
+            # rows, so treat absent scheduler entries as explicitly unscheduled
+            # instead of crashing before the materialization result is drained.
+            tokens = [scheduler_output.num_scheduled_tokens.get(i, 0) for i in req_ids]
             num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens

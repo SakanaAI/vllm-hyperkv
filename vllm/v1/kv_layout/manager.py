@@ -160,11 +160,12 @@ class DynamicKVLayoutManager:
         state.visible_blocks_by_group = _copy_visible_blocks(
             current_blocks.blocks, state.visible_token_count, state.block_size
         )
-        state.retained_logical_blocks = tuple(
-            block
-            for block in state.retained_logical_blocks
-            if block in state.logical_block_to_blocks
-        )
+        # Keep layout-visible raw blocks even when they are not source-leaseable.
+        # A non-block-aligned materialized segment can put new raw tokens behind
+        # a physical row that also contains materialized tokens; those logical
+        # blocks intentionally stay out of logical_block_to_blocks, but dropping
+        # them here would make the virtual layout's physical-token sum drift from
+        # visible_token_count on the next append.
         for logical_block in _logical_blocks_for_range(
             old_computed_token_count,
             new_computed_token_count,
@@ -326,6 +327,16 @@ class DynamicKVLayoutManager:
                 producer_args=dict(intent.producer_args),
                 commit_mode=intent.commit_mode,
                 trigger_token_index=request.num_computed_tokens,
+                request_instance_id=int(getattr(request, "request_instance_id", 0)),
+                retained_tail_span=LogicalTokenSpan(
+                    intent.source_span.end, request.num_computed_tokens
+                ),
+                tail_refresh_mode=intent.tail_refresh_mode,
+                policy_variant=state.config.policy_variant,
+                pending_output_mode=state.config.pending_output_mode,
+                max_compression_lag_tokens=state.config.max_compression_lag_tokens,
+                preemption_mode=state.config.preemption_mode,
+                preemption_error_code=state.config.preemption_error_code,
                 tail_refresh_plan=tail_refresh_plan,
             )
             if producer is not None:
@@ -538,11 +549,14 @@ class DynamicKVLayoutManager:
                 compression_lag_tokens=lag_tokens,
             )
         max_lag = state.config.max_compression_lag_tokens
-        if max_lag is not None and max_lag_tokens > max_lag:
+        if max_lag is not None and max_lag_tokens >= max_lag:
+            # The scheduler checks backpressure before assigning the next decode
+            # token. Blocking only after lag exceeds the cap permits one extra
+            # sampled token beyond the caller's nominal overlap-tail budget.
             return KVBackpressureDecision(
                 should_block=state.config.backpressure_action == "stall",
                 should_fail=state.config.backpressure_action == "fail",
-                reason="max_compression_lag_tokens exceeded",
+                reason="max_compression_lag_tokens reached",
                 active_job_id=max_job_id,
                 compression_lag_tokens=max_lag_tokens,
             )

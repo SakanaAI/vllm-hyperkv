@@ -1466,9 +1466,10 @@ class GPUModelRunner(
             command.request_id
             for command in scheduler_output.kv_materialization_commands
         )
-        if self.kv_materialization_executor is not None:
+        kv_materialization_executor = getattr(self, "kv_materialization_executor", None)
+        if kv_materialization_executor is not None:
             scheduled_req_ids.update(
-                self.kv_materialization_executor.request_ids_with_pending_work()
+                kv_materialization_executor.request_ids_with_pending_work()
             )
         cached_req_ids = self.input_batch.req_id_to_index.keys()
         resumed_req_ids = scheduler_output.scheduled_cached_reqs.resumed_req_ids

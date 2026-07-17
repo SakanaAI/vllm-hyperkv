@@ -24,7 +24,11 @@ def test_valid_config_is_typed() -> None:
             "kv_memory": {
                 "policy": "prompt_sliding_tail",
                 "policy_args": {"tail_tokens": 16},
-                "commit_mode": "immediate",
+                "policy_variant": "overlap_no_refresh",
+                "commit_mode": "overlap",
+                "pending_output_mode": "continue_until_commit",
+                "preemption_mode": "fail",
+                "preemption_error_code": "hyperkv_overlap_preempted",
                 "max_inflight_jobs_per_request": 2,
                 "max_compression_lag_tokens": 8,
                 "backpressure_action": "stall",
@@ -37,6 +41,11 @@ def test_valid_config_is_typed() -> None:
     assert config.enabled
     assert config.policy == "prompt_sliding_tail"
     assert config.policy_args == {"tail_tokens": 16}
+    assert config.policy_variant == "overlap_no_refresh"
+    assert config.commit_mode == "overlap"
+    assert config.pending_output_mode == "continue_until_commit"
+    assert config.preemption_mode == "fail"
+    assert config.preemption_error_code == "hyperkv_overlap_preempted"
     assert config.max_inflight_jobs_per_request == 2
     assert config.max_compression_lag_tokens == 8
     assert not config.fail_on_materialization_error
@@ -50,6 +59,24 @@ def test_valid_config_is_typed() -> None:
         ({"policy": ""}, "non-empty"),
         ({"policy_args": []}, "policy_args"),
         ({"commit_mode": "later"}, "commit_mode"),
+        ({"policy_variant": "bad variant"}, "policy_variant"),
+        (
+            {
+                "policy_variant": "overlap_no_refresh",
+                "commit_mode": "overlap",
+                "pending_output_mode": "continue_until_commit",
+            },
+            "max_compression_lag_tokens",
+        ),
+        (
+            {
+                "policy_variant": "overlap_no_refresh",
+                "commit_mode": "barrier",
+                "pending_output_mode": "continue_until_commit",
+            },
+            "barrier compatibility",
+        ),
+        ({"preemption_mode": "fail"}, "preemption_error_code"),
         ({"max_inflight_jobs_per_request": 0}, "positive integer"),
         ({"backpressure_action": "ignore"}, "backpressure_action"),
         ({"fail_on_materialization_error": "yes"}, "boolean"),

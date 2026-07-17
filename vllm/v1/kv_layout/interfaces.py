@@ -33,6 +33,11 @@ KVSegmentKind = Literal["raw", "materialized", "external"]
 KVModelPositionMode = Literal["logical_original", "explicit"]
 KVMaterializationStatus = Literal["pending", "success", "failed", "cancelled"]
 KVTailRefreshMode = Literal["none", "required"]
+KVTailKVPolicy = Literal["none", "refresh", "preserve"]
+KVPendingOutputMode = Literal[
+    "passthrough", "retain", "resample_after_refresh", "continue_until_commit"
+]
+KVPreemptionMode = Literal["recompute", "fail"]
 KVJobLifecycleState = Literal[
     "raw_active",
     "raw_leased_compressing",
@@ -208,8 +213,42 @@ class KVMaterializationJob:
     producer_args: Mapping[str, object]
     commit_mode: Literal["barrier", "overlap"]
     trigger_token_index: int
+    request_instance_id: int = 0
+    retained_tail_span: LogicalTokenSpan | None = None
+    tail_refresh_mode: KVTailRefreshMode = "none"
+    tail_kv_policy: KVTailKVPolicy = "none"
+    policy_variant: str = "default"
+    pending_output_mode: KVPendingOutputMode = "passthrough"
+    max_compression_lag_tokens: int | None = None
+    preemption_mode: KVPreemptionMode = "recompute"
+    preemption_error_code: str | None = None
     tail_refresh_plan: KVTailRefreshPlan | None = None
+    boundary_candidate: object | None = None
+    cohort_id: int = 0
+    cohort_size: int = 1
+    queue_depth: int = 0
+    scheduler_trigger_ms: float | None = None
     trigger_time_s: float = field(default_factory=time.monotonic)
+
+    def __post_init__(self) -> None:
+        if not self.job_id:
+            raise ValueError("job_id must be non-empty")
+        if not self.request_id:
+            raise ValueError("request_id must be non-empty")
+        if self.request_instance_id < 0:
+            raise ValueError("request_instance_id must be non-negative")
+        if self.cohort_id < 0:
+            raise ValueError("cohort_id must be non-negative")
+        if self.cohort_size <= 0:
+            raise ValueError("cohort_size must be positive")
+        if self.queue_depth < 0:
+            raise ValueError("queue_depth must be non-negative")
+        if self.max_compression_lag_tokens is not None and (
+            self.max_compression_lag_tokens <= 0
+        ):
+            raise ValueError(
+                "max_compression_lag_tokens must be positive when provided"
+            )
 
 
 KVMaterializationCommand: TypeAlias = KVMaterializationJob
@@ -334,6 +373,10 @@ class KVMaterializationContext:
     @property
     def request_id(self) -> str:
         return self.job.request_id
+
+    @property
+    def request_instance_id(self) -> int:
+        return self.job.request_instance_id
 
     @property
     def source_span(self) -> LogicalTokenSpan:

@@ -503,6 +503,20 @@ def test_non_block_aligned_materialized_tail_does_not_register_raw_source() -> N
         200,
     ]
 
+    manager.on_tokens_scheduled(
+        request,  # type: ignore[arg-type]
+        old_computed_token_count=20,
+        new_computed_token_count=21,
+        current_blocks=KVCacheBlocks(kv_manager.rows),
+    )
+
+    assert state.visible_token_count == 18
+    assert 4 in state.retained_logical_blocks
+    assert 5 in state.retained_logical_blocks
+    assert 4 not in state.make_context(21).retained_logical_blocks
+    assert 5 not in state.make_context(21).retained_logical_blocks
+    assert state.layout.visible_token_count == 18
+
 
 def test_barrier_materialization_blocks_only_the_active_request() -> None:
     request = FakeRequest(num_prompt_tokens=0)
@@ -589,6 +603,90 @@ def test_backpressure_uses_worst_active_materialization_job() -> None:
     assert decision.active_job_id == first_job.job_id
     assert decision.compression_lag_tokens == 9
     assert request.dynamic_kv_state.stats.current_compression_lag_tokens == 9
+
+
+def test_overlap_backpressure_blocks_at_exact_lag_cap() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "overlap",
+            "max_compression_lag_tokens": 2,
+            "backpressure_action": "stall",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    producer_name = f"dummy_{uuid4().hex}"
+    producer = DummyProducer(producer_name)
+    KVLayoutRegistry.register_producer(producer_name, lambda: producer)
+
+    job = manager.start_materialization(
+        request,  # type: ignore[arg-type]
+        KVMaterializationIntent(
+            request_id=request.request_id,
+            base_epoch=0,
+            source_span=LogicalTokenSpan(4, 8),
+            target_token_count=4,
+            producer_name=producer_name,
+            commit_mode="overlap",
+            reason="unit-test",
+        ),
+        kv_manager,
+    )
+    request.num_computed_tokens = job.trigger_token_index + 1
+    early_decision = manager.backpressure_decision(request)  # type: ignore[arg-type]
+    assert not early_decision.should_block
+
+    request.num_computed_tokens = job.trigger_token_index + 2
+    decision = manager.backpressure_decision(request)  # type: ignore[arg-type]
+
+    assert decision.should_block
+    assert not decision.should_fail
+    assert decision.active_job_id == job.job_id
+    assert decision.reason == "max_compression_lag_tokens reached"
+    assert decision.compression_lag_tokens == 2
+
+
+def test_materialization_job_carries_overlap_provenance() -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "policy_variant": "overlap_no_refresh",
+            "commit_mode": "overlap",
+            "pending_output_mode": "continue_until_commit",
+            "max_compression_lag_tokens": 4,
+            "preemption_mode": "fail",
+            "preemption_error_code": "hyperkv_overlap_preempted",
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    producer_name = f"dummy_{uuid4().hex}"
+    producer = DummyProducer(producer_name)
+    KVLayoutRegistry.register_producer(producer_name, lambda: producer)
+
+    job = manager.start_materialization(
+        request,  # type: ignore[arg-type]
+        KVMaterializationIntent(
+            request_id=request.request_id,
+            base_epoch=0,
+            source_span=LogicalTokenSpan(4, 8),
+            target_token_count=4,
+            producer_name=producer_name,
+            commit_mode="overlap",
+            reason="unit-test",
+        ),
+        kv_manager,
+    )
+
+    assert job.policy_variant == "overlap_no_refresh"
+    assert job.pending_output_mode == "continue_until_commit"
+    assert job.max_compression_lag_tokens == 4
+    assert job.preemption_mode == "fail"
+    assert job.preemption_error_code == "hyperkv_overlap_preempted"
+    assert job.retained_tail_span == LogicalTokenSpan(8, 16)
 
 
 def test_stale_materialization_result_releases_reserved_blocks() -> None:

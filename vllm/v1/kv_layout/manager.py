@@ -327,7 +327,9 @@ class DynamicKVLayoutManager:
                 producer_args=dict(intent.producer_args),
                 commit_mode=intent.commit_mode,
                 trigger_token_index=request.num_computed_tokens,
-                request_instance_id=int(getattr(request, "request_instance_id", 0)),
+                request_instance_id=int(
+                    getattr(request, "request_instance_id", self._next_job_index)
+                ),
                 retained_tail_span=LogicalTokenSpan(
                     intent.source_span.end, request.num_computed_tokens
                 ),
@@ -442,9 +444,27 @@ class DynamicKVLayoutManager:
         return tuple(commands)
 
     def has_worker_materialization_jobs(self) -> bool:
-        """Return true while worker-owned materialization can touch the model/GPU."""
+        """Return true while worker-owned materialization work is pending."""
 
         return any(job.use_worker_materializer for job in self._jobs.values())
+
+    def has_blocking_worker_materialization_jobs(self) -> bool:
+        """Return true for worker jobs that must serialize normal forwards.
+
+        Barrier materialization and required tail refresh can rewrite the active
+        model-runner row before the next sample. Overlap materialization without
+        tail refresh writes only scheduler-reserved target blocks, so decoding can
+        continue until request-local backpressure reaches the configured lag cap.
+        """
+
+        return any(
+            job.use_worker_materializer
+            and (
+                job.job.commit_mode == "barrier"
+                or job.job.tail_refresh_plan is not None
+            )
+            for job in self._jobs.values()
+        )
 
     def handle_materialization_results(
         self,

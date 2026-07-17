@@ -345,6 +345,8 @@ def test_worker_materialization_command_commits_after_worker_result() -> None:
     assert commands == (job,)
     assert manager.take_pending_worker_commands() == ()
     assert request.dynamic_kv_state.active_job_ids == {job.job_id}
+    assert manager.has_worker_materialization_jobs()
+    assert manager.has_blocking_worker_materialization_jobs()
 
     failed = manager.handle_materialization_results(
         (
@@ -365,6 +367,50 @@ def test_worker_materialization_command_commits_after_worker_result() -> None:
     assert request.dynamic_kv_state.materialized_segments[-1].producer_metadata == {
         "worker": True
     }
+
+
+def test_overlap_worker_materialization_does_not_globally_block_before_lag_cap() -> (
+    None
+):
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "overlap",
+            "max_compression_lag_tokens": 4,
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    materializer_name = f"worker_{uuid4().hex}"
+    materializer = DummyWorkerMaterializer(materializer_name)
+    KVLayoutRegistry.register_worker_materializer(
+        materializer_name, lambda: materializer
+    )
+
+    job = manager.start_materialization(
+        request,  # type: ignore[arg-type]
+        KVMaterializationIntent(
+            request_id=request.request_id,
+            base_epoch=0,
+            source_span=LogicalTokenSpan(4, 8),
+            target_token_count=4,
+            producer_name=materializer_name,
+            commit_mode="overlap",
+            reason="unit-test",
+        ),
+        kv_manager,
+    )
+
+    assert manager.has_worker_materialization_jobs()
+    assert not manager.has_blocking_worker_materialization_jobs()
+    request.num_computed_tokens = job.trigger_token_index + 3
+    early_decision = manager.backpressure_decision(request)  # type: ignore[arg-type]
+    assert not early_decision.should_block
+    request.num_computed_tokens = job.trigger_token_index + 4
+    decision = manager.backpressure_decision(request)  # type: ignore[arg-type]
+    assert decision.should_block
+    assert decision.active_job_id == job.job_id
 
 
 def test_required_tail_refresh_plan_covers_downstream_raw_tokens() -> None:

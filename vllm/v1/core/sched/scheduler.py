@@ -365,10 +365,10 @@ class Scheduler(SchedulerInterface):
 
         self._poll_dynamic_kv_materialization_results()
         self.kv_cache_manager.new_step_starts()
-        if self.dynamic_kv_layout_manager.has_worker_materialization_jobs():
-            # Worker materializers can run GPU work and tail-refresh replay against
-            # the loaded target model. Serialize them against normal forwards until
-            # vLLM has a model-runner-owned async refresh queue.
+        if self.dynamic_kv_layout_manager.has_blocking_worker_materialization_jobs():
+            # Barrier materializers and required tail-refresh replay can touch the
+            # active model-runner rows. Pure overlap jobs write only reserved target
+            # blocks and are governed by request-local lag backpressure instead.
             token_budget = 0
 
         # First, schedule the RUNNING requests.
@@ -379,9 +379,7 @@ class Scheduler(SchedulerInterface):
                 self.dynamic_kv_layout_manager.backpressure_decision(request)
             )
             if dynamic_kv_backpressure.should_fail:
-                self.finish_requests(
-                    request.request_id, RequestStatus.FINISHED_ERROR
-                )
+                self.finish_requests(request.request_id, RequestStatus.FINISHED_ERROR)
                 continue
             if dynamic_kv_backpressure.should_block:
                 req_index += 1
@@ -1136,7 +1134,9 @@ class Scheduler(SchedulerInterface):
             kv_visible_tokens.append(
                 self.dynamic_kv_layout_manager.get_visible_token_count(req)
             )
-            kv_layout_epochs.append(self.dynamic_kv_layout_manager.get_layout_epoch(req))
+            kv_layout_epochs.append(
+                self.dynamic_kv_layout_manager.get_layout_epoch(req)
+            )
 
         return CachedRequestData(
             req_ids=req_ids,
@@ -1908,8 +1908,7 @@ class Scheduler(SchedulerInterface):
         if unsupported:
             unsupported_str = ", ".join(sorted(set(unsupported)))
             raise ValueError(
-                f"Dynamic KV policy {policy_name!r} does not support: "
-                f"{unsupported_str}"
+                f"Dynamic KV policy {policy_name!r} does not support: {unsupported_str}"
             )
 
     def add_request(self, request: Request) -> None:

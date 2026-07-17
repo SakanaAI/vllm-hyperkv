@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Small worker-batch boundary for dynamic KV materializers.
 
-This rebuild branch keeps batching as a typed plugin seam without pulling in the
-larger queued-batch runtime. The single-job executor can ignore these contracts,
-while HyperKV unit tests and plugins can still share one stable batched context.
+This rebuild branch keeps batching as a typed plugin seam and a compact worker
+runtime. HyperKV plugins receive one stable batched context without exposing
+KVCacheManager internals or scheduler-owned block state.
 """
 
 from __future__ import annotations

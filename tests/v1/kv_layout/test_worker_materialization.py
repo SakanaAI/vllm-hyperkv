@@ -13,13 +13,19 @@ Key contracts:
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from uuid import uuid4
 
 import torch
 
 from vllm.sampling_params import SamplingParams
+from vllm.v1.kv_layout.batch_interfaces import (
+    KVMaterializationBatchContext,
+    KVMaterializationBatchOutput,
+    KVMaterializationBatchPerformanceStats,
+    KVMaterializationItemOutput,
+)
 from vllm.v1.kv_layout.interfaces import (
     KVCacheGeometry,
     KVMaterializationContext,
@@ -77,6 +83,77 @@ class _WritingMaterializer:
         self.cleaned.append(request_id)
 
 
+class _BatchWritingMaterializer(_WritingMaterializer):
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.prepared_batches: list[KVMaterializationBatchContext] = []
+        self.batch_contexts: list[KVMaterializationBatchContext] = []
+        self.finished_batches: list[str] = []
+
+    def supports_batch(
+        self,
+        items: Sequence[object],
+        geometry: KVCacheGeometry,
+    ) -> bool:
+        del geometry
+        return len(items) >= 2
+
+    def prepare_batch(self, context: KVMaterializationBatchContext) -> None:
+        self.prepared_batches.append(context)
+
+    def materialize_batch(
+        self, context: KVMaterializationBatchContext
+    ) -> KVMaterializationBatchOutput:
+        self.batch_contexts.append(context)
+        batch_size = len(context.items)
+        target_tokens = context.target_writer.target_token_count
+        shape = (
+            batch_size,
+            1,
+            context.cache_geometry.num_kv_heads,
+            target_tokens,
+            context.cache_geometry.head_size,
+        )
+        keys = torch.empty(shape, dtype=torch.float32)
+        values = torch.empty(shape, dtype=torch.float32)
+        outputs: list[KVMaterializationItemOutput] = []
+        for row, item in enumerate(context.items):
+            keys[row].fill_(11.0 + row)
+            values[row].fill_(21.0 + row)
+            outputs.append(
+                KVMaterializationItemOutput(
+                    job_id=item.job_id,
+                    request_id=item.request_id,
+                    request_instance_id=item.request_instance_id,
+                    producer_metadata={"batch_row": row},
+                )
+            )
+        sequence_ids = context.target_writer.sequence_ids_tensor
+        cache_ids = sequence_ids.unsqueeze(1).expand(-1, target_tokens)
+        context.target_writer.write_kv(
+            keys,
+            values,
+            sequence_ids=sequence_ids,
+            cache_ids=cache_ids,
+            layer_indices=(0,),
+        )
+        return KVMaterializationBatchOutput(
+            batch_id=context.batch_id,
+            compatibility_id=context.compatibility_id,
+            items=tuple(outputs),
+            performance_stats=KVMaterializationBatchPerformanceStats(
+                launched_batch_size=batch_size,
+                source_token_count=sum(
+                    len(item.source_token_ids) for item in context.items
+                ),
+                target_token_count=batch_size * target_tokens,
+            ),
+        )
+
+    def finish_batch(self, batch_id: str) -> None:
+        self.finished_batches.append(batch_id)
+
+
 class _TailRefreshRunner:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
@@ -93,17 +170,23 @@ class _TailRefreshRunner:
         return {"runner_tail_refresh": True}
 
 
-def _request_state() -> CachedRequestState:
+def _request_state(
+    req_id: str = "req",
+    *,
+    output_token_ids: Sequence[int] | None = None,
+    block_ids: tuple[list[int], ...] | None = None,
+    num_computed_tokens: int = 6,
+) -> CachedRequestState:
     return CachedRequestState(
-        req_id="req",
+        req_id=req_id,
         prompt_token_ids=[10, 11],
         mm_features=[],
         sampling_params=SamplingParams(),
         generator=None,
-        block_ids=([0, 1],),
-        num_computed_tokens=6,
-        output_token_ids=[30, 31, 32, 33],
-        kv_visible_tokens=6,
+        block_ids=block_ids or ([0, 1],),
+        num_computed_tokens=num_computed_tokens,
+        output_token_ids=list(output_token_ids or [30, 31, 32, 33]),
+        kv_visible_tokens=num_computed_tokens,
         kv_layout_epoch=0,
     )
 
@@ -124,17 +207,31 @@ def _job(materializer_name: str, request_id: str = "req") -> KVMaterializationJo
     )
 
 
+def _poll_until_results(
+    executor: KVWorkerMaterializationExecutor,
+    requests: Mapping[str, CachedRequestState],
+    *,
+    expected_count: int,
+) -> tuple[KVMaterializationResult, ...]:
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        results = executor.poll(requests)
+        if len(results) == expected_count:
+            return results
+        if results:
+            raise AssertionError(
+                f"expected {expected_count} KV materialization results, "
+                f"got {len(results)}"
+            )
+        time.sleep(0.01)
+    raise AssertionError("timed out waiting for KV materialization result")
+
+
 def _poll_until_result(
     executor: KVWorkerMaterializationExecutor,
     requests: Mapping[str, CachedRequestState],
 ) -> KVMaterializationResult:
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        results = executor.poll(requests)
-        if results:
-            return results[0]
-        time.sleep(0.01)
-    raise AssertionError("timed out waiting for KV materialization result")
+    return _poll_until_results(executor, requests, expected_count=1)[0]
 
 
 def test_executor_materializes_with_source_tokens_and_writer() -> None:
@@ -165,6 +262,66 @@ def test_executor_materializes_with_source_tokens_and_writer() -> None:
     torch.testing.assert_close(cache[0, 1, :2], torch.full((2, 2, 3), 3.0))
     torch.testing.assert_close(cache[1, 1, :2], torch.full((2, 2, 3), 7.0))
     assert torch.count_nonzero(cache[:, 1, 2:]) == 0
+
+
+def test_executor_materializes_compatible_jobs_as_one_worker_batch() -> None:
+    name = f"batch_writer_{uuid4().hex}"
+    materializer = _BatchWritingMaterializer(name)
+    KVLayoutRegistry.register_worker_materializer(name, lambda: materializer)
+    cache = torch.zeros((2, 6, 4, 2, 3), dtype=torch.float32)
+    executor = KVWorkerMaterializationExecutor(
+        kv_caches=[cache],
+        block_size=4,
+        device=torch.device("cpu"),
+        model_name="unit-test-model",
+        target_model=None,
+    )
+    job_a = replace(
+        _job(name, request_id="req-a"),
+        producer_args={"max_batch_size": 4},
+        commit_mode="overlap",
+        request_instance_id=1,
+        target_spans=(PhysicalKVSpan(0, (2,), token_count=2),),
+    )
+    job_b = replace(
+        _job(name, request_id="req-b"),
+        producer_args={"max_batch_size": 4},
+        commit_mode="overlap",
+        request_instance_id=2,
+        target_spans=(PhysicalKVSpan(0, (3,), token_count=2),),
+    )
+    requests = {
+        "req-a": _request_state("req-a", output_token_ids=[30, 31, 32, 33]),
+        "req-b": _request_state("req-b", output_token_ids=[40, 41, 42, 43]),
+    }
+
+    immediate = executor.submit_commands((job_a, job_b), requests)
+    results = _poll_until_results(executor, requests, expected_count=2)
+
+    assert immediate == ()
+    assert [result.status for result in results] == ["success", "success"]
+    assert {result.job_id for result in results} == {job_a.job_id, job_b.job_id}
+    assert {
+        result.job_id: result.producer_metadata["batch_row"] for result in results
+    } == {job_a.job_id: 0, job_b.job_id: 1}
+    assert materializer.contexts == []
+    assert len(materializer.prepared_batches) == 1
+    assert len(materializer.batch_contexts) == 1
+    batch_context = materializer.batch_contexts[0]
+    assert [item.job_id for item in batch_context.items] == [
+        job_a.job_id,
+        job_b.job_id,
+    ]
+    assert [item.source_token_ids for item in batch_context.items] == [
+        (30, 31, 32, 33),
+        (40, 41, 42, 43),
+    ]
+    assert materializer.finished_batches == [batch_context.batch_id]
+    torch.testing.assert_close(cache[0, 2, :2], torch.full((2, 2, 3), 11.0))
+    torch.testing.assert_close(cache[1, 2, :2], torch.full((2, 2, 3), 21.0))
+    torch.testing.assert_close(cache[0, 3, :2], torch.full((2, 2, 3), 12.0))
+    torch.testing.assert_close(cache[1, 3, :2], torch.full((2, 2, 3), 22.0))
+    assert torch.count_nonzero(cache[:, 2:4, 2:]) == 0
 
 
 def test_executor_source_token_setup_failure_returns_typed_result() -> None:

@@ -21,7 +21,15 @@ from vllm.v1.kv_layout.interfaces import (
     KVMaterializationContext,
     KVMaterializationJob,
 )
+from vllm.v1.kv_layout.policies import DynamicNoopCachePolicy
 from vllm.v1.kv_layout.registry import KVLayoutRegistry
+
+
+def test_dynamic_noop_policy_is_registered() -> None:
+    assert "dynamic_noop" in KVLayoutRegistry.registered_policies()
+    assert isinstance(
+        KVLayoutRegistry.get_policy("dynamic_noop", {}), DynamicNoopCachePolicy
+    )
 
 
 class _NoopWorkerMaterializer:

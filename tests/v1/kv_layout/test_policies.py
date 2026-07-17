@@ -12,6 +12,7 @@ import pytest
 
 from vllm.v1.kv_layout.interfaces import KVPolicyContext
 from vllm.v1.kv_layout.policies import (
+    DynamicNoopCachePolicy,
     PeriodicRawTruncationPolicy,
     PromptSlidingTailPolicy,
 )
@@ -32,6 +33,18 @@ def _context(
         retained_logical_blocks=retained_blocks,
         visible_token_count=computed_tokens,
     )
+
+
+def test_dynamic_noop_policy_never_emits_plan() -> None:
+    policy = DynamicNoopCachePolicy()
+
+    assert policy.add_tokens_prefill(_context()) is None
+    assert policy.add_tokens_decode(_context()) is None
+
+
+def test_dynamic_noop_rejects_args() -> None:
+    with pytest.raises(ValueError, match="dynamic_noop"):
+        DynamicNoopCachePolicy({"tail_tokens": 4})
 
 
 def test_prompt_sliding_tail_keeps_prompt_anchor_blocks() -> None:
@@ -57,9 +70,7 @@ def test_prompt_sliding_tail_noops_when_selection_is_unchanged() -> None:
 
 @pytest.mark.parametrize("generated_tokens", [3, 5, 7])
 def test_periodic_raw_truncation_waits_for_trigger(generated_tokens: int) -> None:
-    policy = PeriodicRawTruncationPolicy(
-        {"tail_tokens": 4, "trigger_tokens": 4}
-    )
+    policy = PeriodicRawTruncationPolicy({"tail_tokens": 4, "trigger_tokens": 4})
 
     plan = policy.add_tokens_decode(
         _context(computed_tokens=5 + generated_tokens, retained_blocks=(0, 1, 2))
@@ -69,9 +80,7 @@ def test_periodic_raw_truncation_waits_for_trigger(generated_tokens: int) -> Non
 
 
 def test_periodic_raw_truncation_emits_at_trigger_boundary() -> None:
-    policy = PeriodicRawTruncationPolicy(
-        {"tail_tokens": 4, "trigger_tokens": 8}
-    )
+    policy = PeriodicRawTruncationPolicy({"tail_tokens": 4, "trigger_tokens": 8})
 
     plan = policy.add_tokens_decode(
         _context(computed_tokens=21, retained_blocks=(0, 1, 2, 3, 4, 5))

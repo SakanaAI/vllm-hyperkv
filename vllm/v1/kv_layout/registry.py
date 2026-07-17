@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping
 from vllm.v1.kv_layout.interfaces import KVSegmentProducer, KVWorkerMaterializer
 from vllm.v1.kv_layout.policies import (
     CachePolicy,
+    DynamicNoopCachePolicy,
     NoopCachePolicy,
     PeriodicRawTruncationPolicy,
     PromptSlidingTailPolicy,
@@ -126,6 +127,7 @@ class KVLayoutRegistry:
 
 def register_builtin_kv_layout_components() -> None:
     KVLayoutRegistry.register_policy("none", NoopCachePolicy)
+    KVLayoutRegistry.register_policy("dynamic_noop", DynamicNoopCachePolicy)
     KVLayoutRegistry.register_policy("prompt_sliding_tail", PromptSlidingTailPolicy)
     KVLayoutRegistry.register_policy(
         "periodic_raw_truncation", PeriodicRawTruncationPolicy

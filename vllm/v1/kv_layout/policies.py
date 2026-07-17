@@ -34,11 +34,13 @@ from vllm.v1.kv_layout.interfaces import (
 class CachePolicy(Protocol):
     name: str
 
-    def add_tokens_prefill(self, context: KVPolicyContext) -> KVPolicyDecision | None:
-        ...
+    def add_tokens_prefill(
+        self, context: KVPolicyContext
+    ) -> KVPolicyDecision | None: ...
 
-    def add_tokens_decode(self, context: KVPolicyContext) -> KVPolicyDecision | None:
-        ...
+    def add_tokens_decode(
+        self, context: KVPolicyContext
+    ) -> KVPolicyDecision | None: ...
 
 
 class NoopCachePolicy:
@@ -47,6 +49,27 @@ class NoopCachePolicy:
     def __init__(self, policy_args: Mapping[str, object] | None = None) -> None:
         if policy_args:
             raise ValueError("`none` policy does not accept policy_args")
+
+    def add_tokens_prefill(self, context: KVPolicyContext) -> KVRetentionPlan | None:
+        return None
+
+    def add_tokens_decode(self, context: KVPolicyContext) -> KVRetentionPlan | None:
+        return None
+
+
+class DynamicNoopCachePolicy:
+    """Enabled dynamic-KV request that never mutates the cache layout.
+
+    This isolates dynamic-KV admission, scheduler bookkeeping, worker visible-KV
+    cursor handling, and generated-token tracking from actual retention or
+    materialization work. It is intended for throughput baselines, not serving.
+    """
+
+    name = "dynamic_noop"
+
+    def __init__(self, policy_args: Mapping[str, object] | None = None) -> None:
+        if policy_args:
+            raise ValueError("`dynamic_noop` policy does not accept policy_args")
 
     def add_tokens_prefill(self, context: KVPolicyContext) -> KVRetentionPlan | None:
         return None
@@ -64,8 +87,7 @@ class PromptSlidingTailPolicy:
         anchor_prompt_tokens = policy_args.get("anchor_prompt_tokens", "all")
         if anchor_prompt_tokens != "all":
             raise ValueError(
-                "prompt_sliding_tail currently supports only "
-                "anchor_prompt_tokens='all'"
+                "prompt_sliding_tail currently supports only anchor_prompt_tokens='all'"
             )
 
     def add_tokens_prefill(self, context: KVPolicyContext) -> KVRetentionPlan | None:

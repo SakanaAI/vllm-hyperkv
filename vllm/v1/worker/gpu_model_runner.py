@@ -152,6 +152,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_layout.interfaces import KVMaterializationJob, KVMaterializationResult
+from vllm.v1.kv_layout.step_telemetry import DynamicKVStepTelemetry
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -434,6 +435,9 @@ class GPUModelRunner(
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        self.dynamic_kv_step_telemetry = DynamicKVStepTelemetry.from_env(
+            component="worker"
+        )
 
         model_config = self.model_config
         cache_config = self.cache_config
@@ -4361,6 +4365,13 @@ class GPUModelRunner(
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+        execute_start_s = time.perf_counter()
+        preprocess_start_s = execute_start_s
+        preprocess_cpu_ms: float | None = None
+        forward_enqueue_cpu_ms: float | None = None
+        postprocess_cpu_ms: float | None = None
+        telemetry_fields: dict[str, Any] | None = None
+
         if self.execute_model_state is not None:
             raise RuntimeError(
                 "State error: sample_tokens() must be called "
@@ -4410,6 +4421,31 @@ class GPUModelRunner(
                     return make_empty_encoder_model_runner_output(scheduler_output)
 
             if not num_scheduled_tokens:
+                self.dynamic_kv_step_telemetry.append(
+                    "vllm_dynamic_kv_worker_step",
+                    {
+                        "worker_execute_preprocess_cpu_ms": (
+                            time.perf_counter() - preprocess_start_s
+                        )
+                        * 1000.0,
+                        "worker_execute_total_cpu_ms": (
+                            time.perf_counter() - execute_start_s
+                        )
+                        * 1000.0,
+                        "worker_num_reqs": int(self.input_batch.num_reqs),
+                        "worker_dynamic_reqs": int(
+                            len(self.input_batch.dynamic_kv_req_ids)
+                        ),
+                        "worker_total_scheduled_tokens": 0,
+                        "worker_max_scheduled_tokens": 0,
+                        "worker_uniform_decode": False,
+                        "worker_num_tokens_padded": 0,
+                        "worker_num_reqs_padded": int(self.input_batch.num_reqs),
+                        "worker_should_ubatch": False,
+                        "worker_cudagraph_mode": "none",
+                        "worker_batch_descriptor": "none",
+                    },
+                )
                 if (
                     self.parallel_config.distributed_executor_backend
                     == "external_launcher"
@@ -4610,6 +4646,49 @@ class GPUModelRunner(
                 scheduler_output, num_tokens_padded, intermediate_tensors
             )
 
+            preprocess_cpu_ms = (time.perf_counter() - preprocess_start_s) * 1000.0
+            computed_tokens_np = self.input_batch.num_computed_tokens_cpu[:num_reqs]
+            visible_tokens_np = self.input_batch.kv_visible_tokens_cpu[:num_reqs]
+            lag_tokens_np = np.maximum(computed_tokens_np - visible_tokens_np, 0)
+            dynamic_req_count = sum(
+                1 for req_id in req_ids if req_id in self.input_batch.dynamic_kv_req_ids
+            )
+            telemetry_fields = {
+                "worker_execute_preprocess_cpu_ms": preprocess_cpu_ms,
+                "worker_num_reqs": int(num_reqs),
+                "worker_dynamic_reqs": int(dynamic_req_count),
+                "worker_total_scheduled_tokens": int(num_tokens_unpadded),
+                "worker_max_scheduled_tokens": int(max_num_scheduled_tokens),
+                "worker_uniform_decode": self._is_uniform_decode(
+                    max_num_scheduled_tokens,
+                    self.uniform_decode_query_len,
+                    num_tokens_unpadded,
+                    num_reqs,
+                ),
+                "worker_num_tokens_padded": int(num_tokens_padded),
+                "worker_num_reqs_padded": int(num_reqs_padded),
+                "worker_should_ubatch": bool(should_ubatch),
+                "worker_cudagraph_mode": getattr(
+                    cudagraph_mode, "name", str(cudagraph_mode)
+                ),
+                "worker_batch_descriptor": str(batch_desc),
+                "worker_dynamic_output_token_history_enabled": bool(
+                    self.input_batch.sampling_metadata.output_token_ids
+                ),
+                "worker_computed_tokens_sum": int(computed_tokens_np.sum()),
+                "worker_computed_tokens_max": int(
+                    computed_tokens_np.max() if num_reqs else 0
+                ),
+                "worker_visible_tokens_sum": int(visible_tokens_np.sum()),
+                "worker_visible_tokens_max": int(
+                    visible_tokens_np.max() if num_reqs else 0
+                ),
+                "worker_compression_lag_tokens_sum": int(lag_tokens_np.sum()),
+                "worker_compression_lag_tokens_max": int(
+                    lag_tokens_np.max() if num_reqs else 0
+                ),
+            }
+
         # Set cudagraph mode to none if calc_kv_scales is true.
         # KV scales calculation involves dynamic operations that are incompatible
         # with CUDA graph capture.
@@ -4630,6 +4709,7 @@ class GPUModelRunner(
         # When spec decode is enabled, defer connector finalization
         # (wait_for_save + clear metadata) until after draft model runs.
         defer_kv_connector_finalize = self.speculative_config is not None
+        forward_start_s = time.perf_counter()
         with (
             set_forward_context(
                 attn_metadata,
@@ -4655,7 +4735,9 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+        forward_enqueue_cpu_ms = (time.perf_counter() - forward_start_s) * 1000.0
 
+        postprocess_start_s = time.perf_counter()
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
                 # True when EAGLE 3 is used.
@@ -4714,6 +4796,22 @@ class GPUModelRunner(
                 )
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
+
+        postprocess_cpu_ms = (time.perf_counter() - postprocess_start_s) * 1000.0
+        if telemetry_fields is not None:
+            telemetry_fields.update(
+                {
+                    "worker_execute_forward_enqueue_cpu_ms": forward_enqueue_cpu_ms,
+                    "worker_execute_postprocess_cpu_ms": postprocess_cpu_ms,
+                    "worker_execute_total_cpu_ms": (
+                        time.perf_counter() - execute_start_s
+                    )
+                    * 1000.0,
+                }
+            )
+            self.dynamic_kv_step_telemetry.append(
+                "vllm_dynamic_kv_worker_step", telemetry_fields
+            )
 
         self.execute_model_state = ExecuteModelState(
             scheduler_output,

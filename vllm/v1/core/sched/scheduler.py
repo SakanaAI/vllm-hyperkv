@@ -52,6 +52,7 @@ from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutp
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig
 from vllm.v1.kv_layout.interfaces import KVMaterializationIntent
 from vllm.v1.kv_layout.manager import DynamicKVLayoutManager
+from vllm.v1.kv_layout.step_telemetry import DynamicKVStepTelemetry
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -239,6 +240,9 @@ class Scheduler(SchedulerInterface):
             metrics_collector=self.kv_metrics_collector,
         )
         self.dynamic_kv_layout_manager = DynamicKVLayoutManager(block_size)
+        self.dynamic_kv_step_telemetry = DynamicKVStepTelemetry.from_env(
+            component="scheduler"
+        )
         # Bind GPU block pool to the KV connector. This must happen after
         # kv_cache_manager is constructed so block_pool is available.
         if self.connector is not None:
@@ -330,7 +334,43 @@ class Scheduler(SchedulerInterface):
                 pass
         return num_new_tokens
 
+    def _dynamic_kv_running_telemetry(self) -> dict[str, int]:
+        running_dynamic = 0
+        visible_sum = 0
+        visible_max = 0
+        computed_sum = 0
+        computed_max = 0
+        lag_sum = 0
+        lag_max = 0
+        active_jobs = 0
+        for request in self.running:
+            state = request.dynamic_kv_state
+            if state is None or not state.enabled:
+                continue
+            running_dynamic += 1
+            computed = int(request.num_computed_tokens)
+            visible = int(state.visible_token_count)
+            lag = max(0, computed - visible)
+            visible_sum += visible
+            visible_max = max(visible_max, visible)
+            computed_sum += computed
+            computed_max = max(computed_max, computed)
+            lag_sum += lag
+            lag_max = max(lag_max, lag)
+            active_jobs += len(state.active_job_ids)
+        return {
+            "running_dynamic_reqs": running_dynamic,
+            "running_dynamic_visible_tokens_sum": visible_sum,
+            "running_dynamic_visible_tokens_max": visible_max,
+            "running_dynamic_computed_tokens_sum": computed_sum,
+            "running_dynamic_computed_tokens_max": computed_max,
+            "running_dynamic_compression_lag_tokens_sum": lag_sum,
+            "running_dynamic_compression_lag_tokens_max": lag_max,
+            "running_dynamic_active_jobs": active_jobs,
+        }
+
     def schedule(self) -> SchedulerOutput:
+        schedule_start_s = time.perf_counter()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -941,6 +981,28 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        scheduled_dynamic_reqs = 0
+        for req_id in scheduler_output.num_scheduled_tokens:
+            request = self.requests.get(req_id)
+            state = None if request is None else request.dynamic_kv_state
+            if state is not None and state.enabled:
+                scheduled_dynamic_reqs += 1
+        scheduled_token_counts = list(scheduler_output.num_scheduled_tokens.values())
+        self.dynamic_kv_step_telemetry.append(
+            "vllm_dynamic_kv_scheduler_step",
+            {
+                "scheduler_schedule_cpu_ms": (time.perf_counter() - schedule_start_s)
+                * 1000.0,
+                "running_reqs": len(self.running),
+                "waiting_reqs": len(self.waiting) + len(self.skipped_waiting),
+                "scheduled_reqs": len(scheduled_token_counts),
+                "scheduled_dynamic_reqs": scheduled_dynamic_reqs,
+                "scheduled_tokens_sum": int(sum(scheduled_token_counts)),
+                "scheduled_tokens_max": int(max(scheduled_token_counts, default=0)),
+                "token_budget_remaining": int(token_budget),
+                **self._dynamic_kv_running_telemetry(),
+            },
+        )
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1343,6 +1405,11 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        update_start_s = time.perf_counter()
+        dynamic_policy_checks = 0
+        dynamic_policy_decision_ms = 0.0
+        dynamic_materialization_intents = 0
+        dynamic_retention_plans = 0
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -1500,11 +1567,21 @@ class Scheduler(SchedulerInterface):
                     stopped = True
 
             if new_token_ids and not stopped:
+                policy_start_s = time.perf_counter()
                 kv_decision = self.dynamic_kv_layout_manager.maybe_decide_after_decode(
                     request
                 )
+                dynamic_policy_decision_ms += (
+                    time.perf_counter() - policy_start_s
+                ) * 1000.0
+                if (
+                    request.dynamic_kv_state is not None
+                    and request.dynamic_kv_state.enabled
+                ):
+                    dynamic_policy_checks += 1
                 if kv_decision is not None:
                     if isinstance(kv_decision, KVMaterializationIntent):
+                        dynamic_materialization_intents += 1
                         try:
                             self.dynamic_kv_layout_manager.start_materialization(
                                 request, kv_decision, self.kv_cache_manager
@@ -1519,6 +1596,7 @@ class Scheduler(SchedulerInterface):
                             request.resumable = False
                             stopped = True
                     else:
+                        dynamic_retention_plans += 1
                         try:
                             retained_blocks = (
                                 self.dynamic_kv_layout_manager.validate_retention_plan(
@@ -1698,6 +1776,21 @@ class Scheduler(SchedulerInterface):
                         finished_requests=finished_set
                     )
             finished_req_ids.clear()
+
+        self.dynamic_kv_step_telemetry.append(
+            "vllm_dynamic_kv_scheduler_update",
+            {
+                "scheduler_update_cpu_ms": (time.perf_counter() - update_start_s)
+                * 1000.0,
+                "scheduled_reqs": len(num_scheduled_tokens),
+                "scheduled_tokens_sum": int(sum(num_scheduled_tokens.values())),
+                "dynamic_policy_checks": dynamic_policy_checks,
+                "dynamic_policy_decision_ms_sum": dynamic_policy_decision_ms,
+                "dynamic_materialization_intents": dynamic_materialization_intents,
+                "dynamic_retention_plans": dynamic_retention_plans,
+                **self._dynamic_kv_running_telemetry(),
+            },
+        )
 
         if (
             stats := self.make_stats(

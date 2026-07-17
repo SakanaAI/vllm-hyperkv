@@ -7,12 +7,15 @@ Logical positions stay append-only; workers receive committed row replacements.
 
 from __future__ import annotations
 
+import json
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_layout.block_utils import (
     _copy_visible_blocks,
@@ -48,6 +51,9 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.request import Request
+
+
+logger = init_logger(__name__)
 
 
 class DynamicKVLayoutManager:
@@ -148,6 +154,12 @@ class DynamicKVLayoutManager:
             return
         if new_computed_token_count < old_computed_token_count:
             raise ValueError("dynamic KV computed-token count cannot move backward")
+
+        self._record_tail_generation_schedule(
+            state=state,
+            old_computed_token_count=old_computed_token_count,
+            new_computed_token_count=new_computed_token_count,
+        )
 
         old_visible_token_count = state.visible_token_count
         self._register_new_logical_blocks(
@@ -665,6 +677,7 @@ class DynamicKVLayoutManager:
                 commit_token_index=None,
                 completed_time_s=result.completed_time_s,
                 error="stale materialization result",
+                result=result,
             )
             state.active_job_ids.discard(job_state.job.job_id)
             if state.stats is not None:
@@ -686,6 +699,7 @@ class DynamicKVLayoutManager:
                 commit_token_index=None,
                 completed_time_s=result.completed_time_s,
                 error=result.error,
+                result=result,
             )
             state.active_job_ids.discard(job_state.job.job_id)
             if state.stats is not None:
@@ -738,13 +752,22 @@ class DynamicKVLayoutManager:
             - job_state.job.source_span.length
             + job_state.job.target_token_count
         )
+        producer_metadata = dict(result.producer_metadata)
+        producer_metadata.update(
+            _materialization_telemetry_metadata(
+                job_state,
+                result=result,
+                commit_token_index=request.num_computed_tokens,
+                completed_time_s=result.completed_time_s,
+            )
+        )
         materialized_segment = KVVisibleSegment(
             kind="materialized",
             logical_span=job_state.job.source_span,
             physical_token_count=job_state.job.target_token_count,
             physical_spans=job_state.job.target_spans,
             producer_name=job_state.job.producer_name,
-            producer_metadata=result.producer_metadata,
+            producer_metadata=producer_metadata,
         )
         state.materialized_segments = tuple(
             sorted(
@@ -789,6 +812,7 @@ class DynamicKVLayoutManager:
             commit_token_index=request.num_computed_tokens,
             completed_time_s=result.completed_time_s,
             error=None,
+            result=result,
         )
         self._cleanup_job_state(
             job_state,
@@ -833,12 +857,19 @@ class DynamicKVLayoutManager:
         commit_token_index: int | None,
         completed_time_s: float,
         error: str | None,
+        result: KVMaterializationResult | None = None,
     ) -> None:
         state = request.dynamic_kv_state
         if state is None:
             return
         job = job_state.job
-        latency_ms = max(0.0, (completed_time_s - job.trigger_time_s) * 1000.0)
+        telemetry = _materialization_telemetry_metadata(
+            job_state,
+            result=result,
+            commit_token_index=commit_token_index,
+            completed_time_s=completed_time_s,
+        )
+        perf = result.performance_stats if result is not None else None
         state.events.append(
             KVMaterializationEvent(
                 job_id=job.job_id,
@@ -848,12 +879,70 @@ class DynamicKVLayoutManager:
                 target_token_count=job.target_token_count,
                 trigger_token_index=job.trigger_token_index,
                 commit_token_index=commit_token_index,
-                latency_ms=latency_ms,
+                latency_ms=_float_or_none(
+                    telemetry["vllm_dynamic_kv_scheduler_latency_ms"]
+                ),
                 status=status,  # type: ignore[arg-type]
                 lifecycle_state=lifecycle_state,
+                queue_wait_ms=None if perf is None else perf.queue_wait_ms,
+                materialize_ms=None if perf is None else perf.materialize_ms,
+                tail_refresh_ms=None if perf is None else perf.tail_refresh_ms,
+                write_ms=None if perf is None else perf.write_ms,
+                total_worker_ms=None if perf is None else perf.total_worker_ms,
+                worker_tokens_per_second=(
+                    None if perf is None else perf.tokens_per_second
+                ),
+                tail_generation_token_count=int(
+                    telemetry["vllm_dynamic_kv_tail_generation_token_count"]
+                ),
+                tail_schedule_ms=_float_or_none(
+                    telemetry["vllm_dynamic_kv_tail_schedule_ms"]
+                ),
+                tail_overlap_window_ms=_float_or_none(
+                    telemetry["vllm_dynamic_kv_tail_overlap_window_ms"]
+                ),
+                commit_lag_tokens=_int_or_none(
+                    telemetry["vllm_dynamic_kv_commit_lag_tokens"]
+                ),
                 error=error,
             )
         )
+        _append_scheduler_metrics_jsonl(
+            job_state,
+            result=result,
+            status=status,
+            lifecycle_state=lifecycle_state,
+            commit_token_index=commit_token_index,
+            completed_time_s=completed_time_s,
+            error=error,
+            telemetry=telemetry,
+        )
+
+    def _record_tail_generation_schedule(
+        self,
+        *,
+        state: DynamicKVRequestState,
+        old_computed_token_count: int,
+        new_computed_token_count: int,
+    ) -> None:
+        now_s: float | None = None
+        for job_id in tuple(state.active_job_ids):
+            job_state = self._jobs.get(job_id)
+            if job_state is None:
+                continue
+            scheduled_tail_tokens = max(
+                0,
+                new_computed_token_count
+                - max(old_computed_token_count, job_state.job.trigger_token_index),
+            )
+            if scheduled_tail_tokens <= 0:
+                continue
+            if now_s is None:
+                now_s = time.monotonic()
+            job_state.tail_generation_token_count += scheduled_tail_tokens
+            if job_state.tail_generation_start_s is None:
+                job_state.tail_generation_start_s = now_s
+            job_state.tail_generation_end_s = now_s
 
     def _register_new_logical_blocks(
         self,
@@ -912,3 +1001,125 @@ class DynamicKVLayoutManager:
             visible_token_count=state.visible_token_count,
             segments=segments,
         )
+
+
+def _materialization_telemetry_metadata(
+    job_state: KVMaterializationJobState,
+    *,
+    result: KVMaterializationResult | None,
+    commit_token_index: int | None,
+    completed_time_s: float,
+) -> dict[str, object]:
+    job = job_state.job
+    perf = result.performance_stats if result is not None else None
+    return {
+        "vllm_dynamic_kv_scheduler_latency_ms": max(
+            0.0, (completed_time_s - job.trigger_time_s) * 1000.0
+        ),
+        "vllm_dynamic_kv_queue_wait_ms": None if perf is None else perf.queue_wait_ms,
+        "vllm_dynamic_kv_worker_materialize_ms": (
+            None if perf is None else perf.materialize_ms
+        ),
+        "vllm_dynamic_kv_tail_refresh_ms": (
+            None if perf is None else perf.tail_refresh_ms
+        ),
+        "vllm_dynamic_kv_write_ms": None if perf is None else perf.write_ms,
+        "vllm_dynamic_kv_worker_total_ms": (
+            None if perf is None else perf.total_worker_ms
+        ),
+        "vllm_dynamic_kv_worker_tokens_per_second": (
+            None if perf is None else perf.tokens_per_second
+        ),
+        "vllm_dynamic_kv_tail_generation_token_count": int(
+            job_state.tail_generation_token_count
+        ),
+        "vllm_dynamic_kv_tail_schedule_ms": _tail_schedule_ms(job_state),
+        "vllm_dynamic_kv_tail_overlap_window_ms": _tail_overlap_window_ms(
+            job_state, completed_time_s
+        ),
+        "vllm_dynamic_kv_commit_lag_tokens": (
+            None
+            if commit_token_index is None
+            else max(0, int(commit_token_index) - int(job.trigger_token_index))
+        ),
+    }
+
+
+def _append_scheduler_metrics_jsonl(
+    job_state: KVMaterializationJobState,
+    *,
+    result: KVMaterializationResult | None,
+    status: str,
+    lifecycle_state: KVJobLifecycleState,
+    commit_token_index: int | None,
+    completed_time_s: float,
+    error: str | None,
+    telemetry: Mapping[str, object],
+) -> None:
+    job = job_state.job
+    metrics_path = job.producer_args.get("metrics_jsonl_path")
+    if not isinstance(metrics_path, str) or not metrics_path:
+        return
+    row = {
+        "event": "vllm_dynamic_kv_materialization_result",
+        "request_id": job.request_id,
+        "job_id": job.job_id,
+        "producer_name": job.producer_name,
+        "status": status,
+        "lifecycle_state": lifecycle_state,
+        "commit_mode": job.commit_mode,
+        "source_logical_start": int(job.source_span.start),
+        "source_logical_end": int(job.source_span.end),
+        "source_token_count": int(job.source_span.length),
+        "target_token_count": int(job.target_token_count),
+        "trigger_token_index": int(job.trigger_token_index),
+        "commit_token_index": commit_token_index,
+        "completed_time_s": float(completed_time_s),
+        "error": error,
+        **dict(telemetry),
+    }
+    if result is not None and result.producer_metadata:
+        row["producer_metadata"] = dict(result.producer_metadata)
+    try:
+        path = Path(metrics_path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception:
+        logger.exception(
+            "Failed to append dynamic KV scheduler telemetry for job %s to %s",
+            job.job_id,
+            metrics_path,
+        )
+
+
+def _tail_schedule_ms(job_state: KVMaterializationJobState) -> float | None:
+    if (
+        job_state.tail_generation_start_s is None
+        or job_state.tail_generation_end_s is None
+    ):
+        return None
+    return max(
+        0.0,
+        (job_state.tail_generation_end_s - job_state.tail_generation_start_s) * 1000.0,
+    )
+
+
+def _tail_overlap_window_ms(
+    job_state: KVMaterializationJobState, completed_time_s: float
+) -> float | None:
+    if job_state.tail_generation_start_s is None:
+        return None
+    return max(0.0, (completed_time_s - job_state.tail_generation_start_s) * 1000.0)
+
+
+def _float_or_none(value: object) -> float | None:
+    if value is None:
+        return None
+    return float(value)
+
+
+def _int_or_none(value: object) -> int | None:
+    if value is None:
+        return None
+    return int(value)

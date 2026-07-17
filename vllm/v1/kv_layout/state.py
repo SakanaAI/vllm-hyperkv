@@ -42,6 +42,9 @@ class KVMaterializationJobState:
     lifecycle_state: KVJobLifecycleState = "raw_leased_compressing"
     source_lease_released: bool = False
     target_released: bool = False
+    tail_generation_token_count: int = 0
+    tail_generation_start_s: float | None = None
+    tail_generation_end_s: float | None = None
 
     @property
     def target_block_count(self) -> int:

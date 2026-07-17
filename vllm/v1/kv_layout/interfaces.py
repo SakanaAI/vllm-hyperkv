@@ -465,6 +465,16 @@ class KVMaterializationEvent:
     latency_ms: float | None
     status: KVMaterializationStatus
     lifecycle_state: KVJobLifecycleState
+    queue_wait_ms: float | None = None
+    materialize_ms: float | None = None
+    tail_refresh_ms: float | None = None
+    write_ms: float | None = None
+    total_worker_ms: float | None = None
+    worker_tokens_per_second: float | None = None
+    tail_generation_token_count: int = 0
+    tail_schedule_ms: float | None = None
+    tail_overlap_window_ms: float | None = None
+    commit_lag_tokens: int | None = None
     error: str | None = None
 
 

@@ -11,8 +11,10 @@ Key contracts:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -25,6 +27,7 @@ from vllm.v1.kv_layout.interfaces import (
     KVMaterializationContext,
     KVMaterializationIntent,
     KVMaterializationJob,
+    KVMaterializationPerformanceStats,
     KVMaterializationResult,
     KVRetentionPlan,
     KVVisibleSegment,
@@ -310,6 +313,94 @@ def test_overlap_materialization_commits_target_after_success() -> None:
     assert state.pending_worker_update
 
 
+def test_overlap_materialization_records_compression_vs_tail_telemetry(
+    tmp_path: Path,
+) -> None:
+    request = FakeRequest(num_prompt_tokens=0)
+    config = KVMemoryConfig.from_object(
+        {
+            "policy": "prompt_sliding_tail",
+            "policy_args": {"tail_tokens": 16},
+            "commit_mode": "overlap",
+            "max_compression_lag_tokens": 8,
+        }
+    )
+    manager, kv_manager = _init_manager(request, config)
+    producer_name = f"dummy_{uuid4().hex}"
+    producer = DummyProducer(producer_name)
+    KVLayoutRegistry.register_producer(producer_name, lambda: producer)
+    metrics_path = tmp_path / "dynamic_kv_metrics.jsonl"
+
+    job = manager.start_materialization(
+        request,  # type: ignore[arg-type]
+        KVMaterializationIntent(
+            request_id=request.request_id,
+            base_epoch=0,
+            source_span=LogicalTokenSpan(4, 8),
+            target_token_count=4,
+            producer_name=producer_name,
+            producer_args={"metrics_jsonl_path": str(metrics_path)},
+            commit_mode="overlap",
+            reason="unit-test",
+        ),
+        kv_manager,
+    )
+
+    appended_block = KVCacheBlock(block_id=200, ref_cnt=1)
+    kv_manager.rows = (kv_manager.rows[0] + [appended_block],)
+    manager.on_tokens_scheduled(
+        request,  # type: ignore[arg-type]
+        old_computed_token_count=16,
+        new_computed_token_count=20,
+        current_blocks=KVCacheBlocks(kv_manager.rows),
+    )
+    request.num_computed_tokens = 20
+    producer.results.append(
+        KVMaterializationResult(
+            job_id=job.job_id,
+            request_id=request.request_id,
+            status="success",
+            producer_metadata={"worker": True},
+            performance_stats=KVMaterializationPerformanceStats(
+                queue_wait_ms=1.25,
+                materialize_ms=2.5,
+                write_ms=0.25,
+                total_worker_ms=3.0,
+                tokens_per_second=1600.0,
+            ),
+        )
+    )
+
+    failed = manager.poll_materialization_results(
+        {request.request_id: request},
+        kv_manager,  # type: ignore[arg-type]
+    )
+
+    assert failed == ()
+    state = request.dynamic_kv_state
+    metadata = state.materialized_segments[-1].producer_metadata
+    assert metadata["worker"] is True
+    assert metadata["vllm_dynamic_kv_tail_generation_token_count"] == 4
+    assert metadata["vllm_dynamic_kv_commit_lag_tokens"] == 4
+    assert metadata["vllm_dynamic_kv_worker_materialize_ms"] == 2.5
+    assert metadata["vllm_dynamic_kv_queue_wait_ms"] == 1.25
+    assert metadata["vllm_dynamic_kv_tail_schedule_ms"] is not None
+    event = state.events[-1]
+    assert event.tail_generation_token_count == 4
+    assert event.commit_lag_tokens == 4
+    assert event.materialize_ms == 2.5
+    assert event.queue_wait_ms == 1.25
+    assert event.tail_overlap_window_ms is not None
+
+    rows = [json.loads(line) for line in metrics_path.read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["event"] == "vllm_dynamic_kv_materialization_result"
+    assert rows[0]["job_id"] == job.job_id
+    assert rows[0]["status"] == "success"
+    assert rows[0]["vllm_dynamic_kv_tail_generation_token_count"] == 4
+    assert rows[0]["vllm_dynamic_kv_worker_materialize_ms"] == 2.5
+
+
 def test_worker_materialization_command_commits_after_worker_result() -> None:
     request = FakeRequest(num_prompt_tokens=0)
     config = KVMemoryConfig.from_object(
@@ -364,9 +455,9 @@ def test_worker_materialization_command_commits_after_worker_result() -> None:
     assert failed == ()
     assert [block.block_id for block in kv_manager.rows[0]] == [0, 100, 2, 3]
     assert request.dynamic_kv_state.layout_epoch == 1
-    assert request.dynamic_kv_state.materialized_segments[-1].producer_metadata == {
-        "worker": True
-    }
+    metadata = request.dynamic_kv_state.materialized_segments[-1].producer_metadata
+    assert metadata["worker"] is True
+    assert "vllm_dynamic_kv_scheduler_latency_ms" in metadata
 
 
 def test_overlap_worker_materialization_does_not_globally_block_before_lag_cap() -> (

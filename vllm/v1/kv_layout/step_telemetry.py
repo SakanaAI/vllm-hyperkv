@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,8 @@ class DynamicKVStepTelemetry:
 
     Key contracts:
     - Missing path disables telemetry.
-    - ``interval`` samples by local component step index; ``1`` records every row.
+    - ``interval`` samples by event-local step index; ``1`` records every row.
+    - Rows keep a component-local append index for cross-event ordering.
     - I/O failures are logged once and then telemetry is disabled for the process.
     """
 
@@ -38,6 +39,7 @@ class DynamicKVStepTelemetry:
     interval: int = 1
     component: str = "unknown"
     step_index: int = 0
+    event_step_indices: dict[str, int] = field(default_factory=dict)
     _disabled_after_error: bool = False
 
     @classmethod
@@ -71,13 +73,16 @@ class DynamicKVStepTelemetry:
             return
         step_index = self.step_index
         self.step_index += 1
-        if step_index % self.interval != 0:
+        event_step_index = self.event_step_indices.get(event, 0)
+        self.event_step_indices[event] = event_step_index + 1
+        if event_step_index % self.interval != 0:
             return
         assert self.path is not None
         row = {
             "event": event,
             "component": self.component,
             "step_index": step_index,
+            "event_step_index": event_step_index,
             "time_s": time.time(),
             **fields,
         }

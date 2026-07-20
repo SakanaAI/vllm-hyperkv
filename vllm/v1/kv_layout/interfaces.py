@@ -110,6 +110,13 @@ class KVVisibleSegment:
 
 @dataclass(frozen=True, slots=True)
 class KVPolicyContext:
+    """Request-local policy view for one dynamic-KV decision.
+
+    ``token_ids`` may be a borrowed request-owned sequence. Policies may read
+    indices below ``computed_token_count`` during the current call only; they
+    must not mutate the sequence or retain it after returning a decision.
+    """
+
     request_id: str
     prompt_token_count: int
     computed_token_count: int
@@ -117,7 +124,7 @@ class KVPolicyContext:
     layout_epoch: int
     retained_logical_blocks: tuple[int, ...]
     visible_token_count: int
-    token_ids: tuple[int, ...] = ()
+    token_ids: Sequence[int] = ()
 
     @property
     def computed_generated_tokens(self) -> int:

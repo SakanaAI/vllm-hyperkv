@@ -12,6 +12,7 @@ Key contracts:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -77,7 +78,7 @@ class DynamicKVRequestState:
         return self.config.enabled
 
     def make_context(
-        self, computed_token_count: int, token_ids: tuple[int, ...] = ()
+        self, computed_token_count: int, token_ids: Sequence[int] = ()
     ) -> KVPolicyContext:
         return KVPolicyContext(
             request_id=self.request_id,

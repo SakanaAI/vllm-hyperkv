@@ -42,6 +42,7 @@ class FakeRequest:
     request_id: str = "req"
     num_prompt_tokens: int = 5
     num_computed_tokens: int = 0
+    all_token_ids: Sequence[int] = ()
     dynamic_kv_state: object | None = None
     finished: bool = False
 
@@ -147,6 +148,38 @@ def _blocks(count: int, start_id: int = 0) -> list[KVCacheBlock]:
     return [KVCacheBlock(block_id=start_id + i, ref_cnt=1) for i in range(count)]
 
 
+class NoSliceTokenSequence(Sequence[int]):
+    def __init__(self, length: int) -> None:
+        self.length = length
+        self.slice_count = 0
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, index: int | slice) -> int:
+        if isinstance(index, slice):
+            self.slice_count += 1
+            raise AssertionError("dynamic policy context must not slice token ids")
+        if index < 0 or index >= self.length:
+            raise IndexError(index)
+        return index
+
+
+class RecordingPolicy:
+    name = "recording"
+
+    def __init__(self) -> None:
+        self.contexts = []
+
+    def add_tokens_prefill(self, context):
+        del context
+        return None
+
+    def add_tokens_decode(self, context):
+        self.contexts.append(context)
+        return None
+
+
 def _init_manager(
     request: FakeRequest, config: KVMemoryConfig, block_count: int = 4
 ) -> tuple[DynamicKVLayoutManager, FakeKVCacheManager]:
@@ -161,6 +194,29 @@ def _init_manager(
     )
     request.num_computed_tokens = block_count * 4
     return manager, kv_manager
+
+
+def test_decode_policy_context_borrows_token_ids_without_prefix_slice() -> None:
+    token_ids = NoSliceTokenSequence(length=32)
+    request = FakeRequest(
+        num_prompt_tokens=4,
+        num_computed_tokens=16,
+        all_token_ids=token_ids,
+    )
+    config = KVMemoryConfig.from_object({"policy": "dynamic_noop"})
+    manager = DynamicKVLayoutManager(block_size=4)
+    manager.init_request(request, config)  # type: ignore[arg-type]
+    policy = RecordingPolicy()
+    request.dynamic_kv_state.policy = policy
+
+    decision = manager.maybe_decide_after_decode(request)  # type: ignore[arg-type]
+
+    assert decision is None
+    assert token_ids.slice_count == 0
+    assert len(policy.contexts) == 1
+    context = policy.contexts[0]
+    assert context.token_ids is token_ids
+    assert context.computed_token_count == 16
 
 
 def test_raw_retention_commit_compacts_visible_rows() -> None:

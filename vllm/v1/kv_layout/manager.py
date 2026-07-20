@@ -213,9 +213,10 @@ class DynamicKVLayoutManager:
             return None
         if request.num_computed_tokens <= request.num_prompt_tokens:
             return None
-        token_ids = tuple(
-            getattr(request, "all_token_ids", ())[: request.num_computed_tokens]
-        )
+        # ``KVPolicyContext.token_ids`` is a borrowed read-only sequence for
+        # the current decision. Copying the full prefix on every decoded token
+        # makes Python policy checks superlinear near compression boundaries.
+        token_ids = getattr(request, "all_token_ids", ())
         context = state.make_context(request.num_computed_tokens, token_ids=token_ids)
         return state.policy.add_tokens_decode(context)
 

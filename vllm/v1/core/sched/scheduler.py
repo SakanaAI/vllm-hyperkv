@@ -1987,6 +1987,8 @@ class Scheduler(SchedulerInterface):
             unsupported.append("prompt embeddings")
         if request.mm_features:
             unsupported.append("multimodal prompt features")
+        if request.resumable:
+            unsupported.append("resumable sessions")
         if self.use_v2_model_runner:
             unsupported.append("V2 model runner")
         if self.dcp_world_size != 1 or self.pcp_world_size != 1:

@@ -18,9 +18,12 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+import torch
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.kv_layout.config import KVMemoryConfig
 from vllm.v1.kv_layout.interfaces import (
     KVCacheGeometry,
@@ -184,6 +187,34 @@ class RecordingPolicy:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class FakeSchedulerCacheConfig:
+    enable_prefix_caching: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FakeKVCacheGroup:
+    kv_cache_spec: FullAttentionSpec
+
+
+@dataclass(frozen=True, slots=True)
+class FakeKVCacheConfig:
+    kv_cache_groups: tuple[FakeKVCacheGroup, ...]
+
+
+class FakeSamplingParams:
+    prompt_logprobs = None
+
+
+@dataclass(slots=True)
+class FakeSchedulerRequest:
+    kv_memory_config: KVMemoryConfig
+    resumable: bool = True
+    sampling_params: FakeSamplingParams = field(default_factory=FakeSamplingParams)
+    prompt_embeds: object | None = None
+    mm_features: tuple[object, ...] = ()
+
+
 def _init_manager(
     request: FakeRequest, config: KVMemoryConfig, block_count: int = 4
 ) -> tuple[DynamicKVLayoutManager, FakeKVCacheManager]:
@@ -198,6 +229,35 @@ def _init_manager(
     )
     request.num_computed_tokens = block_count * 4
     return manager, kv_manager
+
+
+def test_dynamic_kv_rejects_resumable_sessions() -> None:
+    scheduler = object.__new__(Scheduler)
+    scheduler.cache_config = FakeSchedulerCacheConfig()
+    scheduler.speculative_config = None
+    scheduler.use_pp = False
+    scheduler.is_encoder_decoder = False
+    scheduler.use_v2_model_runner = False
+    scheduler.dcp_world_size = 1
+    scheduler.pcp_world_size = 1
+    scheduler.kv_cache_config = FakeKVCacheConfig(
+        kv_cache_groups=(
+            FakeKVCacheGroup(
+                kv_cache_spec=FullAttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                )
+            ),
+        )
+    )
+    request = FakeSchedulerRequest(
+        kv_memory_config=KVMemoryConfig.from_object({"policy": "dynamic_noop"})
+    )
+
+    with pytest.raises(ValueError, match="resumable sessions"):
+        scheduler._validate_dynamic_kv_request(request)  # type: ignore[arg-type]
 
 
 def test_decode_policy_context_borrows_token_ids_without_prefix_slice() -> None:

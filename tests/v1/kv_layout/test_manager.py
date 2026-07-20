@@ -168,15 +168,19 @@ class NoSliceTokenSequence(Sequence[int]):
 class RecordingPolicy:
     name = "recording"
 
-    def __init__(self) -> None:
-        self.contexts = []
+    def __init__(self, expected_token_ids: Sequence[int]) -> None:
+        self.expected_token_ids = expected_token_ids
+        self.called = False
+        self.computed_token_count = 0
 
     def add_tokens_prefill(self, context):
         del context
         return None
 
     def add_tokens_decode(self, context):
-        self.contexts.append(context)
+        assert context.token_ids is self.expected_token_ids
+        self.called = True
+        self.computed_token_count = context.computed_token_count
         return None
 
 
@@ -206,17 +210,15 @@ def test_decode_policy_context_borrows_token_ids_without_prefix_slice() -> None:
     config = KVMemoryConfig.from_object({"policy": "dynamic_noop"})
     manager = DynamicKVLayoutManager(block_size=4)
     manager.init_request(request, config)  # type: ignore[arg-type]
-    policy = RecordingPolicy()
+    policy = RecordingPolicy(expected_token_ids=token_ids)
     request.dynamic_kv_state.policy = policy
 
     decision = manager.maybe_decide_after_decode(request)  # type: ignore[arg-type]
 
     assert decision is None
     assert token_ids.slice_count == 0
-    assert len(policy.contexts) == 1
-    context = policy.contexts[0]
-    assert context.token_ids is token_ids
-    assert context.computed_token_count == 16
+    assert policy.called
+    assert policy.computed_token_count == 16
 
 
 def test_raw_retention_commit_compacts_visible_rows() -> None:

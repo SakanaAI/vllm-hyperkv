@@ -114,7 +114,9 @@ class KVPolicyContext:
 
     ``token_ids`` may be a borrowed request-owned sequence. Policies may read
     indices below ``computed_token_count`` during the current call only; they
-    must not mutate the sequence or retain it after returning a decision.
+    must not mutate the sequence or retain it after returning a decision. For a
+    single request, vLLM decode token history is append-only across policy calls;
+    owners that rewrite an existing prefix must reset request-local policy state.
     """
 
     request_id: str
